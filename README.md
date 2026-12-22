@@ -6,18 +6,18 @@
 
 ### 新 VPS 一键部署
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/YOUR_GITHUB_USERNAME/my-singbox-setup/main/install.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/Chaobin8/my-singbox-setup/main/install.sh)
 ```
 可选参数：`VPS_IP=你的IP` / `SUB_PORT=10681` / `FORCE=1`
 
 ### 单独开启 BBR+fq 与 16MB UDP 缓冲
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/YOUR_GITHUB_USERNAME/my-singbox-setup/main/scripts/bbr.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/Chaobin8/my-singbox-setup/main/scripts/bbr.sh)
 ```
 
 ### 一键安全卸载
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/YOUR_GITHUB_USERNAME/my-singbox-setup/main/scripts/uninstall.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/Chaobin8/my-singbox-setup/main/scripts/uninstall.sh)
 ```
 
 > 若设为 Private 私有仓库，运行前先 `export GH_TOKEN="你的只读Token"`，并用 `-H "Authorization: Bearer ${GH_TOKEN}"` 拉取 `install.sh`。
