@@ -1,0 +1,1040 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
+  echo "请使用 root 权限运行 sb" >&2
+  exit 1
+fi
+TMP_PY="$(mktemp /tmp/sb_cli.XXXXXX.py)"
+trap 'rm -f "$TMP_PY"' EXIT
+cat > "$TMP_PY" <<'__SB_PYTHON_EOF__'
+import base64
+import copy
+import datetime
+import hashlib
+import json
+import os
+import pathlib
+import platform
+import re
+import secrets
+import shlex
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import urllib.parse
+import urllib.request
+import yaml
+
+BASE = pathlib.Path("/etc/s-box")
+SB_JSON = BASE / "sb.json"
+CLMI_YAML = BASE / "clmi.yaml"
+SBOX_JSON = BASE / "sbox.json"
+JHSUB_TXT = BASE / "jhsub.txt"
+CERT_PEM = BASE / "cert.pem"
+PRIV_KEY = BASE / "private.key"
+PUB_KEY = BASE / "public.key"
+SHA_FILE = BASE / "SHA256.txt"
+SB_BIN = BASE / "sing-box"
+IP_FILE = BASE / "server_ip.log"
+IPCL_FILE = BASE / "server_ipcl.log"
+SUBPORT_FILE = BASE / "subport.log"
+SUBTOKEN_FILE = BASE / "subtoken.log"
+WEBSBOX = pathlib.Path("/root/websbox")
+SRS_DIR = pathlib.Path("/opt/srs")
+SELF_BIN = pathlib.Path("/usr/bin/sb")
+
+DEFAULT_TAGS = {
+    "hysteria2": "🇯🇵 Hysteria2",
+    "vless": "🇯🇵 VLESS",
+    "anytls": "🇯🇵 AnyTLS",
+    "tuic": "🇯🇵 TUIC5",
+    "vmess": "🇯🇵 VMess",
+}
+LINK_FILES = {
+    "vless": BASE / "vl_reality.txt",
+    "vmess": BASE / "vm_ws.txt",
+    "hysteria2": BASE / "hy2.txt",
+    "tuic": BASE / "tuic5.txt",
+    "anytls": BASE / "an.txt",
+}
+SENSITIVE_MODES = {
+    "sb.json": 0o600,
+    "private.key": 0o600,
+    "subtoken.log": 0o600,
+    "sing-box": 0o755,
+    "sb.orig": 0o755,
+}
+SRS_URLS = {
+    "geosite-cn.srs": "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/cn.srs",
+    "geoip-cn.srs": "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/cn.srs",
+}
+
+
+def run(cmd, check=False, text=True):
+    res = subprocess.run(cmd, capture_output=True, text=text)
+    if check and res.returncode != 0:
+        err = res.stderr if text else res.stderr.decode("utf-8", "ignore")
+        out = res.stdout if text else res.stdout.decode("utf-8", "ignore")
+        raise RuntimeError(f"命令失败: {' '.join(cmd)}\n{err or out}")
+    return res
+
+
+def read_text(p, default=""):
+    return p.read_text("utf-8").strip() if p.exists() else default
+
+
+def atomic_write_bytes(path, data, mode=0o644):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp-")
+    tmp_p = pathlib.Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        tmp_p.chmod(mode)
+        os.replace(tmp_p, path)
+    finally:
+        if tmp_p.exists():
+            tmp_p.unlink()
+
+
+def atomic_write_text(path, text, mode=0o644):
+    atomic_write_bytes(path, text.encode("utf-8"), mode)
+
+
+def atomic_write_json(path, obj, mode=0o644):
+    atomic_write_text(path, json.dumps(obj, indent=2, ensure_ascii=False) + "\n", mode)
+
+
+def backup_files(label, paths):
+    ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    bak = BASE / f"backup-{label}-{ts}"
+    bak.mkdir(parents=True, exist_ok=True)
+    bak.chmod(0o700)
+    for p in paths:
+        if p.exists():
+            shutil.copy2(p, bak / p.name)
+    return bak
+
+
+def load_json(path):
+    return json.loads(path.read_text("utf-8"))
+
+
+def load_clash():
+    data = yaml.safe_load(CLMI_YAML.read_text("utf-8"))
+    if not isinstance(data, dict):
+        raise RuntimeError("clmi.yaml 不是有效的 YAML 对象")
+    if data.get("find-process-mode") is False:
+        data["find-process-mode"] = "off"
+    return data
+
+
+def dump_clash(data):
+    return yaml.safe_dump(data, allow_unicode=True, sort_keys=False, width=4096)
+
+
+def sb_check_path(path):
+    res = run([str(SB_BIN), "check", "-c", str(path)])
+    return res.returncode == 0, (res.stderr or res.stdout).strip()
+
+
+def validate_sb_obj(obj, bin_path=SB_BIN, mode=0o600):
+    fd, tmp_name = tempfile.mkstemp(dir=str(BASE), prefix=".chk-", suffix=".json")
+    tmp_p = pathlib.Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(obj, f, indent=2, ensure_ascii=False)
+        tmp_p.chmod(mode)
+        res = run([str(bin_path), "check", "-c", str(tmp_p)])
+        return res.returncode == 0, (res.stderr or res.stdout).strip()
+    finally:
+        if tmp_p.exists():
+            tmp_p.unlink()
+
+
+def validate_clash_text(text):
+    d = yaml.safe_load(text)
+    if not isinstance(d, dict):
+        raise RuntimeError("YAML 校验失败：根节点不是字典")
+    for k in ("proxies", "proxy-groups", "rules"):
+        if not isinstance(d.get(k), list) or not d[k]:
+            raise RuntimeError(f"YAML 校验失败：缺少或为空 {k}")
+    return d
+
+
+def get_inbound(sb, ib_type):
+    for ib in sb.get("inbounds") or []:
+        if isinstance(ib, dict) and ib.get("type") == ib_type:
+            return ib
+    return None
+
+
+def get_cert_info(cert_path):
+    p = pathlib.Path(cert_path)
+    lines = [ln.strip() for ln in p.read_text("utf-8").splitlines() if ln.strip()]
+    der = run(["openssl", "x509", "-in", str(p), "-outform", "DER"], check=True, text=False).stdout
+    sha_hex = hashlib.sha256(der).hexdigest()
+    subj = run(["openssl", "x509", "-in", str(p), "-noout", "-subject", "-nameopt", "RFC2253"]).stdout
+    m = re.search(r"CN=([^,/\n]+)", subj)
+    cn = m.group(1).strip() if m else "www.bing.com"
+    return lines, sha_hex, cn
+
+
+def get_cert_enddate(cert_path):
+    if not cert_path.exists():
+        return "MISSING"
+    res = run(["openssl", "x509", "-in", str(cert_path), "-noout", "-enddate"])
+    return res.stdout.strip().replace("notAfter=", "") if res.returncode == 0 else "UNKNOWN"
+
+
+def get_default_iface():
+    res = run(["ip", "-4", "route", "show", "default"])
+    m = re.search(r"\bdev\s+(\S+)", res.stdout)
+    return m.group(1) if m else "eth0"
+
+
+def get_nat_rules(cmd, target_port):
+    if not shutil.which(cmd):
+        return []
+    res = run([cmd, "-t", "nat", "-S", "PREROUTING"])
+    if res.returncode != 0:
+        return []
+    hits = []
+    tp = str(target_port)
+    for line in res.stdout.splitlines():
+        if not line.startswith("-A PREROUTING ") or not re.search(r"-p\s+udp\b", line):
+            continue
+        md = re.search(r"--dport\s+(\d+(?::\d+)?)", line)
+        mt = re.search(r"-j\s+REDIRECT\s+--to-ports\s+(\d+)|-j\s+DNAT\s+--to-destination\s+:(\d+)", line)
+        if md and mt and (mt.group(1) or mt.group(2)) == tp:
+            hits.append((line, md.group(1)))
+    return hits
+
+
+def get_hy2_ranges(hy2_port):
+    v4 = [r for _, r in get_nat_rules("iptables", hy2_port)]
+    v6 = [r for _, r in get_nat_rules("ip6tables", hy2_port)]
+    return sorted(set(v4 or v6))
+
+
+def replace_hy2_nat(old_port, new_port, ranges):
+    iface = get_default_iface()
+    for cmd in ("iptables", "ip6tables"):
+        if not shutil.which(cmd):
+            continue
+        for raw, _ in get_nat_rules(cmd, old_port):
+            toks = shlex.split(raw)
+            toks[0] = "-D"
+            run([cmd, "-t", "nat"] + toks)
+        for rng in ranges:
+            res = run([
+                cmd, "-t", "nat", "-A", "PREROUTING", "-i", iface,
+                "-p", "udp", "--dport", rng, "-j", "REDIRECT", "--to-ports", str(new_port),
+            ])
+            if res.returncode != 0 and cmd == "iptables":
+                raise RuntimeError(f"iptables 规则添加失败: {res.stderr.strip()}")
+            if res.returncode != 0 and cmd == "ip6tables":
+                print(f"[提示] ip6tables 跳过 ({res.stderr.strip()})")
+    if shutil.which("netfilter-persistent"):
+        run(["netfilter-persistent", "save"])
+    elif shutil.which("service"):
+        run(["service", "iptables", "save"])
+
+
+def http_status(url, timeout=5):
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    req = urllib.request.Request(url, method="HEAD")
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            return resp.status
+    except urllib.error.HTTPError as e:
+        return e.code
+    except Exception:
+        return 0
+
+
+def ensure_symlinks(subtoken):
+    if not subtoken or subtoken in ("srs", ".", "..") or "/" in subtoken:
+        raise RuntimeError(f"非法的订阅路径: {subtoken!r}")
+    sub_dir = WEBSBOX / subtoken
+    sub_dir.mkdir(parents=True, exist_ok=True)
+    sub_dir.chmod(0o755)
+    for fname in ("clmi.yaml", "sbox.json", "jhsub.txt"):
+        dst = sub_dir / fname
+        src = BASE / fname
+        if dst.is_symlink() or dst.exists():
+            if dst.resolve() == src.resolve():
+                continue
+            dst.unlink()
+        os.symlink(str(src), str(dst))
+
+
+def detect_tags(sbox):
+    tags = dict(DEFAULT_TAGS)
+    for ob in sbox.get("outbounds") or []:
+        t = ob.get("type")
+        if t in tags and ob.get("tag"):
+            tags[t] = ob["tag"]
+    return tags
+
+
+def parse_hop_sec(val, default=30):
+    if isinstance(val, int):
+        return val
+    m = re.match(r"^\s*(\d+)\s*s?\s*$", str(val or ""))
+    return int(m.group(1)) if m else default
+
+
+def build_synced_clients(sb, sbox_orig, clmi_orig, hop_override=None, hy2_ranges_override=None, pbk_override=None):
+    server_ip = read_text(IP_FILE)
+    server_ipcl = read_text(IPCL_FILE)
+    public_key = pbk_override if pbk_override is not None else read_text(PUB_KEY)
+    if not server_ip or not server_ipcl:
+        raise RuntimeError("缺少 server_ip.log 或 server_ipcl.log")
+
+    vl = get_inbound(sb, "vless")
+    vm = get_inbound(sb, "vmess")
+    hy = get_inbound(sb, "hysteria2")
+    tu = get_inbound(sb, "tuic")
+    an = get_inbound(sb, "anytls")
+    if not all((vl, vm, hy, tu, an)):
+        raise RuntimeError("sb.json 缺少 5 个协议中的一个或多个入站")
+
+    sbox = copy.deepcopy(sbox_orig)
+    clmi = copy.deepcopy(clmi_orig)
+    tags = detect_tags(sbox)
+
+    hy_port = hy["listen_port"]
+    ranges = hy2_ranges_override if hy2_ranges_override is not None else get_hy2_ranges(hy_port)
+    cm_ports = ",".join(r.replace(":", "-") for r in ranges) if ranges else None
+
+    sha_hex = ""
+    cert_cache = {}
+
+    def tls_meta(ib):
+        nonlocal sha_hex
+        t = ib.get("tls") or {}
+        kp = t.get("key_path", "")
+        cp = t.get("certificate_path", str(CERT_PEM))
+        self_signed = (kp == str(PRIV_KEY))
+        if self_signed:
+            if cp not in cert_cache:
+                cert_cache[cp] = get_cert_info(cp)
+            lines, digest, cn = cert_cache[cp]
+            sha_hex = digest
+            return True, lines, digest, t.get("server_name") or cn
+        return False, None, None, t.get("server_name") or ""
+
+    hy_ss, hy_lines, hy_sha, hy_sni = tls_meta(hy)
+    tu_ss, tu_lines, tu_sha, tu_sni = tls_meta(tu)
+    an_ss, an_lines, an_sha, an_sni = tls_meta(an)
+
+    cur_hop = 30
+    for ob in sbox.get("outbounds") or []:
+        if ob.get("type") == "hysteria2":
+            cur_hop = parse_hop_sec(ob.get("hop_interval"), 30)
+            break
+    hop_sec = hop_override if hop_override is not None else cur_hop
+
+    vl_u = vl["users"][0]
+    vl_tls = vl["tls"]
+    vl_sni = vl_tls["server_name"]
+    vl_sid = vl_tls["reality"]["short_id"][0]
+    vl_flow = vl_u.get("flow", "xtls-rprx-vision")
+
+    vm_u = vm["users"][0]
+    vm_path = (vm.get("transport") or {}).get("path", "")
+    vm_tls = vm.get("tls") or {}
+    vm_tls_on = bool(vm_tls.get("enabled", False))
+    vm_sni = vm_tls.get("server_name", "")
+
+    hy_pw = hy["users"][0]["password"]
+    hy_obfs = hy.get("obfs")
+
+    tu_u = tu["users"][0]
+    tu_cc = tu.get("congestion_control", "bbr")
+
+    an_pw = an["users"][0]["password"]
+
+    for ob in sbox.get("outbounds") or []:
+        t = ob.get("type")
+        if t == "vless":
+            ob["server"] = server_ipcl
+            ob["server_port"] = vl["listen_port"]
+            ob["uuid"] = vl_u["uuid"]
+            ob["flow"] = vl_flow
+            ob["tls"]["server_name"] = vl_sni
+            ob["tls"]["reality"]["public_key"] = public_key
+            ob["tls"]["reality"]["short_id"] = vl_sid
+        elif t == "vmess":
+            ob["server"] = server_ipcl
+            ob["server_port"] = vm["listen_port"]
+            ob["uuid"] = vm_u["uuid"]
+            ob["alter_id"] = vm_u.get("alterId", 0)
+            ob.setdefault("transport", {"type": "ws"})["path"] = vm_path
+            if vm_tls_on:
+                ob["tls"] = {"enabled": True, "server_name": vm_sni, "insecure": False}
+            else:
+                ob.pop("tls", None)
+        elif t == "hysteria2":
+            ob["server"] = server_ipcl
+            ob["server_port"] = hy_port
+            ob["password"] = hy_pw
+            ob["tls"]["server_name"] = hy_sni
+            ob["tls"]["insecure"] = False
+            if hy_ss:
+                ob["tls"]["certificate"] = hy_lines
+            else:
+                ob["tls"].pop("certificate", None)
+            if isinstance(hy_obfs, dict) and hy_obfs.get("type") == "salamander" and hy_obfs.get("password"):
+                ob["obfs"] = {"type": "salamander", "password": hy_obfs["password"]}
+            else:
+                ob.pop("obfs", None)
+            if ranges:
+                ob["server_ports"] = list(ranges)
+                ob["hop_interval"] = f"{hop_sec}s"
+            else:
+                ob.pop("server_ports", None)
+                ob.pop("hop_interval", None)
+        elif t == "tuic":
+            ob["server"] = server_ipcl
+            ob["server_port"] = tu["listen_port"]
+            ob["uuid"] = tu_u["uuid"]
+            ob["password"] = tu_u["password"]
+            ob["congestion_control"] = tu_cc
+            ob["tls"]["server_name"] = tu_sni
+            ob["tls"]["insecure"] = False
+            if tu_ss:
+                ob["tls"]["certificate"] = tu_lines
+            else:
+                ob["tls"].pop("certificate", None)
+        elif t == "anytls":
+            ob["server"] = server_ipcl
+            ob["server_port"] = an["listen_port"]
+            ob["password"] = an_pw
+            ob["tls"]["server_name"] = an_sni
+            ob["tls"]["insecure"] = False
+            if an_ss:
+                ob["tls"]["certificate"] = an_lines
+            else:
+                ob["tls"].pop("certificate", None)
+
+    clmi["find-process-mode"] = "off"
+    for px in clmi.get("proxies") or []:
+        t = px.get("type")
+        if t == "vless":
+            px["server"] = server_ipcl
+            px["port"] = vl["listen_port"]
+            px["uuid"] = vl_u["uuid"]
+            px["flow"] = vl_flow
+            px["servername"] = vl_sni
+            px.setdefault("reality-opts", {})["public-key"] = public_key
+            px["reality-opts"]["short-id"] = vl_sid
+        elif t == "vmess":
+            px["server"] = server_ipcl
+            px["port"] = vm["listen_port"]
+            px["uuid"] = vm_u["uuid"]
+            px["alterId"] = vm_u.get("alterId", 0)
+            px["tls"] = vm_tls_on
+            if vm_tls_on and vm_sni:
+                px["servername"] = vm_sni
+            else:
+                px.pop("servername", None)
+            px.setdefault("ws-opts", {})["path"] = vm_path
+        elif t == "hysteria2":
+            px["server"] = server_ipcl
+            px["port"] = hy_port
+            px["password"] = hy_pw
+            px["sni"] = hy_sni
+            px["skip-cert-verify"] = False
+            if hy_ss:
+                px["fingerprint"] = hy_sha
+            else:
+                px.pop("fingerprint", None)
+            if isinstance(hy_obfs, dict) and hy_obfs.get("type") == "salamander" and hy_obfs.get("password"):
+                px["obfs"] = "salamander"
+                px["obfs-password"] = hy_obfs["password"]
+            else:
+                px.pop("obfs", None)
+                px.pop("obfs-password", None)
+            if cm_ports:
+                px["ports"] = cm_ports
+                px["hop-interval"] = int(hop_sec)
+            else:
+                px.pop("ports", None)
+                px.pop("hop-interval", None)
+        elif t == "tuic":
+            px["server"] = server_ipcl
+            px["port"] = tu["listen_port"]
+            px["uuid"] = tu_u["uuid"]
+            px["password"] = tu_u["password"]
+            px["congestion-controller"] = tu_cc
+            px["sni"] = tu_sni
+            px["skip-cert-verify"] = False
+            if tu_ss:
+                px["fingerprint"] = tu_sha
+            else:
+                px.pop("fingerprint", None)
+        elif t == "anytls":
+            px["server"] = server_ipcl
+            px["port"] = an["listen_port"]
+            px["password"] = an_pw
+            px["sni"] = an_sni
+            px["skip-cert-verify"] = False
+            if an_ss:
+                px["fingerprint"] = an_sha
+            else:
+                px.pop("fingerprint", None)
+
+    q = lambda s: urllib.parse.quote(str(s), safe="")
+    links = {}
+    links["vless"] = (
+        f"vless://{q(vl_u['uuid'])}@{server_ip}:{vl['listen_port']}"
+        f"?encryption=none&flow={q(vl_flow)}&security=reality&sni={q(vl_sni)}"
+        f"&fp=chrome&pbk={q(public_key)}&sid={q(vl_sid)}&type=tcp&headerType=none#{q(tags['vless'])}"
+    )
+    vm_obj = {
+        "v": "2", "ps": tags["vmess"], "add": server_ipcl, "port": str(vm["listen_port"]),
+        "id": vm_u["uuid"], "aid": str(vm_u.get("alterId", 0)), "net": "ws",
+        "type": "none", "host": vm_sni if vm_tls_on else "", "path": vm_path,
+        "tls": "tls" if vm_tls_on else "", "sni": vm_sni if vm_tls_on else "",
+    }
+    links["vmess"] = "vmess://" + base64.b64encode(
+        json.dumps(vm_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    ).decode("ascii")
+    hy_q = ["security=tls", "alpn=h3", "insecure=0", "allowInsecure=0", f"sni={q(hy_sni)}"]
+    if hy_ss:
+        hy_q.append(f"pinSHA256={hy_sha}")
+    if cm_ports:
+        hy_q.append(f"mport={cm_ports}")
+    if isinstance(hy_obfs, dict) and hy_obfs.get("type") == "salamander" and hy_obfs.get("password"):
+        hy_q.append("obfs=salamander")
+        hy_q.append(f"obfs-password={q(hy_obfs['password'])}")
+    links["hysteria2"] = f"hysteria2://{q(hy_pw)}@{server_ip}:{hy_port}?{'&'.join(hy_q)}#{q(tags['hysteria2'])}"
+    tu_ins = 1 if tu_ss else 0
+    links["tuic"] = (
+        f"tuic://{q(tu_u['uuid'])}:{q(tu_u['password'])}@{server_ip}:{tu['listen_port']}"
+        f"?congestion_control={q(tu_cc)}&udp_relay_mode=native&alpn=h3"
+        f"&sni={q(tu_sni)}&insecure={tu_ins}&allowInsecure={tu_ins}#{q(tags['tuic'])}"
+    )
+    an_ins = 1 if an_ss else 0
+    links["anytls"] = (
+        f"anytls://{q(an_pw)}@{server_ip}:{an['listen_port']}"
+        f"?sni={q(an_sni)}&insecure={an_ins}&allowInsecure={an_ins}#{q(tags['anytls'])}"
+    )
+    return sbox, clmi, links, sha_hex
+
+
+def apply_bundle(label, sb_new=None, pbk_new=None, subtoken_new=None, hop_override=None,
+                 hy2_ranges_override=None, sbox_override=None, clmi_override=None, restart=False):
+    sb = sb_new if sb_new is not None else load_json(SB_JSON)
+    sbox_base = sbox_override if sbox_override is not None else load_json(SBOX_JSON)
+    clmi_base = clmi_override if clmi_override is not None else load_clash()
+
+    if sb_new is not None:
+        ok, err = validate_sb_obj(sb_new, mode=0o600)
+        if not ok:
+            raise RuntimeError(f"sb.json 校验失败，已中止:\n{err}")
+
+    sbox_new, clmi_new, links, sha_hex = build_synced_clients(
+        sb, sbox_base, clmi_base,
+        hop_override=hop_override,
+        hy2_ranges_override=hy2_ranges_override,
+        pbk_override=pbk_new,
+    )
+    ok, err = validate_sb_obj(sbox_new, mode=0o644)
+    if not ok:
+        raise RuntimeError(f"sbox.json 校验失败，已中止:\n{err}")
+    clmi_text = dump_clash(clmi_new)
+    validate_clash_text(clmi_text)
+
+    to_bak = [SB_JSON, SBOX_JSON, CLMI_YAML, JHSUB_TXT, PUB_KEY, SHA_FILE, SUBTOKEN_FILE] + list(LINK_FILES.values())
+    bak = backup_files(label, to_bak)
+
+    if sb_new is not None:
+        atomic_write_json(SB_JSON, sb_new, 0o600)
+    if pbk_new is not None:
+        atomic_write_text(PUB_KEY, pbk_new + "\n", 0o644)
+    if sha_hex:
+        atomic_write_text(SHA_FILE, sha_hex + "\n", 0o644)
+    atomic_write_json(SBOX_JSON, sbox_new, 0o644)
+    atomic_write_text(CLMI_YAML, clmi_text, 0o644)
+    for k, lf in LINK_FILES.items():
+        atomic_write_text(lf, links[k] + "\n", 0o644)
+    jh_text = "\n".join(links[k] for k in ("vless", "vmess", "hysteria2", "tuic", "anytls")) + "\n"
+    atomic_write_text(JHSUB_TXT, jh_text, 0o644)
+
+    old_tok = read_text(SUBTOKEN_FILE)
+    cur_tok = subtoken_new if subtoken_new else old_tok
+    if cur_tok:
+        ensure_symlinks(cur_tok)
+        if subtoken_new and subtoken_new != old_tok:
+            atomic_write_text(SUBTOKEN_FILE, subtoken_new + "\n", 0o600)
+            old_dir = WEBSBOX / old_tok
+            if old_tok and old_tok not in ("srs", ".", "..") and "/" not in old_tok and old_dir.exists():
+                if old_dir.resolve().parent == WEBSBOX.resolve():
+                    shutil.rmtree(old_dir)
+
+    if restart:
+        run(["systemctl", "restart", "sing-box"], check=True)
+        st = run(["systemctl", "is-active", "sing-box"]).stdout.strip()
+        if st != "active":
+            raise RuntimeError(f"sing-box 重启后状态异常: {st}（备份位于 {bak}）")
+    return bak, cur_tok
+
+
+def show_status():
+    print("=== 1. 系统与服务 ===")
+    svcs = run(["systemctl", "is-active", "sing-box", "sbox-sub", "netfilter-persistent"]).stdout.split()
+    print("服务状态:", dict(zip(("sing-box", "sbox-sub", "netfilter-persistent"), svcs)))
+    print("负载:", run(["uptime"]).stdout.strip())
+    ver = run([str(SB_BIN), "version"]).stdout.splitlines()
+    print("内核:", ver[0] if ver else "UNKNOWN")
+    print("证书到期:", get_cert_enddate(CERT_PEM))
+
+    print("\n=== 2. 配置校验 ===")
+    for name, p in (("sb.json", SB_JSON), ("sbox.json", SBOX_JSON)):
+        ok, err = sb_check_path(p)
+        print(f"  {name}: {'OK' if ok else 'FAIL ' + err} | mode={oct(p.stat().st_mode & 0o777)}")
+    clmi = load_clash()
+    print(f"  clmi.yaml: OK | mode={oct(CLMI_YAML.stat().st_mode & 0o777)} | find-process-mode={clmi.get('find-process-mode')!r} | rules={len(clmi.get('rules') or [])}")
+
+    sb = load_json(SB_JSON)
+    sbox = load_json(SBOX_JSON)
+    print("\n=== 3. 节点、端口与跳跃 ===")
+    for ib in sb.get("inbounds") or []:
+        print(f"  - {ib.get('tag')} ({ib.get('type')}): port={ib.get('listen_port')}")
+    hy = get_inbound(sb, "hysteria2")
+    if hy:
+        hp = hy["listen_port"]
+        print("  Hy2 NAT v4:", [r for _, r in get_nat_rules("iptables", hp)])
+        print("  Hy2 NAT v6:", [r for _, r in get_nat_rules("ip6tables", hp)])
+        s_hy = next((o for o in sbox["outbounds"] if o.get("type") == "hysteria2"), {})
+        c_hy = next((x for x in clmi["proxies"] if x.get("type") == "hysteria2"), {})
+        print(f"  hop_interval: sbox={s_hy.get('hop_interval')} | clmi={c_hy.get('hop-interval')}s")
+
+    print("\n=== 4. 自动选择策略 ===")
+    s_auto = next((o for o in sbox["outbounds"] if o.get("type") == "urltest"), {})
+    s_sel = next((o for o in sbox["outbounds"] if o.get("type") == "selector"), {})
+    c_auto = next((g for g in clmi["proxy-groups"] if g.get("type") == "url-test"), {})
+    c_sel = next((g for g in clmi["proxy-groups"] if g.get("name") == "节点选择"), {})
+    print(f"  SFA  自动选择: {s_auto.get('outbounds')} | interval={s_auto.get('interval')} | tol={s_auto.get('tolerance')} | default={s_sel.get('default')}")
+    print(f"  Clash 自动选择: {c_auto.get('proxies')} | interval={c_auto.get('interval')}s | tol={c_auto.get('tolerance')} | 首位={(c_sel.get('proxies') or [''])[0]}")
+    print(f"  DNS optimistic: {(sbox.get('dns') or {}).get('optimistic')}")
+
+    print("\n=== 5. 订阅与规则集状态 ===")
+    ip = read_text(IP_FILE)
+    sp = read_text(SUBPORT_FILE)
+    st = read_text(SUBTOKEN_FILE)
+    if sp and st:
+        for fn in ("clmi.yaml", "sbox.json", "jhsub.txt"):
+            code = http_status(f"http://127.0.0.1:{sp}/{st}/{fn}")
+            print(f"  HTTP {code}: http://{ip}:{sp}/{st}/{fn}")
+        for fn in ("geosite-cn.srs", "geoip-cn.srs"):
+            code = http_status(f"http://127.0.0.1:{sp}/srs/{fn}")
+            print(f"  HTTP {code}: srs/{fn}")
+
+    creds = set()
+    vals = []
+    for ib in sb.get("inbounds") or []:
+        u = (ib.get("users") or [{}])[0]
+        v = u.get("uuid") or u.get("password")
+        if v:
+            vals.append(v)
+            creds.add(v)
+    if len(vals) > len(creds):
+        print("\n[提示] 检测到多个协议仍共用同一凭据；如需加固可执行菜单 7（独立轮换凭据与订阅路径）。")
+
+
+def menu_hop_interval():
+    sbox = load_json(SBOX_JSON)
+    s_hy = next((o for o in sbox["outbounds"] if o.get("type") == "hysteria2"), {})
+    print(f"当前 hop_interval: {s_hy.get('hop_interval', '未设置')}")
+    print("建议: 移动宽带/固网选 60 或 120；蜂窝网选 30 或 60")
+    raw = input("输入新的跳跃间隔秒数 (10-600，回车取消): ").strip()
+    if not raw:
+        return
+    sec = int(raw)
+    if not (10 <= sec <= 600):
+        raise RuntimeError("间隔必须在 10 到 600 秒之间")
+    bak, _ = apply_bundle(f"hop-{sec}s", hop_override=sec, restart=False)
+    print(f"OK: 已同步修改 hop_interval={sec}s（备份: {bak}）\n请在 Clash Verge / SFA 点一次更新订阅。")
+
+
+def menu_tune_auto():
+    sbox = load_json(SBOX_JSON)
+    clmi = load_clash()
+    tags = detect_tags(sbox)
+    s_auto = next(o for o in sbox["outbounds"] if o.get("type") == "urltest")
+    s_sel = next(o for o in sbox["outbounds"] if o.get("type") == "selector")
+    c_auto = next(g for g in clmi["proxy-groups"] if g.get("type") == "url-test")
+    c_sel = next(g for g in clmi["proxy-groups"] if g.get("name") == "节点选择")
+
+    print("1. 均衡自动选择 (Hysteria2 + VLESS + AnyTLS)")
+    print("2. 稳定纯 TCP 自动选择 (VLESS + AnyTLS，避开 UDP 限速)")
+    print("3. 默认锁死 VLESS（保留其余节点供手动切换）")
+    print("4. 默认锁死 Hysteria2（保留其余节点供手动切换）")
+    print("5. 调整测速间隔 (interval) 与容差 (tolerance)")
+    print("0. 返回")
+    ch = input("请选择: ").strip()
+
+    def move_first(lst, item):
+        rest = [x for x in lst if x != item]
+        return [item] + rest
+
+    if ch == "1":
+        nodes = [tags["hysteria2"], tags["vless"], tags["anytls"]]
+        s_auto["outbounds"] = nodes
+        c_auto["proxies"] = list(nodes)
+        s_sel["default"] = "自动选择"
+        c_sel["proxies"] = move_first(c_sel["proxies"], "自动选择")
+    elif ch == "2":
+        nodes = [tags["vless"], tags["anytls"]]
+        s_auto["outbounds"] = nodes
+        c_auto["proxies"] = list(nodes)
+        s_sel["default"] = "自动选择"
+        c_sel["proxies"] = move_first(c_sel["proxies"], "自动选择")
+    elif ch == "3":
+        s_sel["default"] = tags["vless"]
+        c_sel["proxies"] = move_first(c_sel["proxies"], tags["vless"])
+    elif ch == "4":
+        s_sel["default"] = tags["hysteria2"]
+        c_sel["proxies"] = move_first(c_sel["proxies"], tags["hysteria2"])
+    elif ch == "5":
+        iv = int(input(f"测速间隔秒数 (当前 {c_auto.get('interval')}, 建议 120-300): ").strip())
+        tol = int(input(f"切换容差毫秒 (当前 {c_auto.get('tolerance')}, 建议 100-150): ").strip())
+        if not (60 <= iv <= 1800) or not (20 <= tol <= 500):
+            raise RuntimeError("数值超出合理范围 (interval: 60-1800, tolerance: 20-500)")
+        s_auto["interval"] = f"{iv}s"
+        c_auto["interval"] = iv
+        s_auto["tolerance"] = tol
+        c_auto["tolerance"] = tol
+    else:
+        return
+
+    s_auto["interrupt_exist_connections"] = False
+    c_auto["lazy"] = True
+    bak, _ = apply_bundle("tune-auto", sbox_override=sbox, clmi_override=clmi, restart=False)
+    print(f"OK: 已更新策略组（备份: {bak}）\n请在 Clash Verge / SFA 更新订阅生效。")
+
+
+def menu_ports():
+    sb = load_json(SB_JSON)
+    items = [(i.get("type"), i.get("tag"), i.get("listen_port")) for i in sb.get("inbounds") or []]
+    for idx, (t, tag, pt) in enumerate(items, 1):
+        print(f"{idx}. 修改 {tag} ({t}) 端口 (当前 {pt})")
+    hy = get_inbound(sb, "hysteria2")
+    print(f"6. 修改 Hysteria2 跳跃端口范围 (当前 {get_hy2_ranges(hy['listen_port'])})")
+    print("0. 返回")
+    ch = input("请选择: ").strip()
+    if ch in ("1", "2", "3", "4", "5"):
+        ib_type, tag, old_pt = items[int(ch) - 1]
+        new_pt = int(input(f"输入 {tag} 新端口 (1-65535): ").strip())
+        if not (1 <= new_pt <= 65535):
+            raise RuntimeError("端口超出范围")
+        used = {i["listen_port"] for i in sb["inbounds"] if i.get("type") != ib_type}
+        if new_pt in used:
+            raise RuntimeError(f"端口 {new_pt} 已被其他协议占用")
+        get_inbound(sb, ib_type)["listen_port"] = new_pt
+        ranges = get_hy2_ranges(old_pt) if ib_type == "hysteria2" else None
+        bak, _ = apply_bundle(f"port-{ib_type}", sb_new=sb, hy2_ranges_override=ranges, restart=True)
+        if ib_type == "hysteria2" and ranges:
+            replace_hy2_nat(old_pt, new_pt, ranges)
+        print(f"OK: {tag} 端口已改为 {new_pt}（备份: {bak}）\n记得同步更新 VPS 安全组防火墙与客户端订阅。")
+    elif ch == "6":
+        hp = hy["listen_port"]
+        raw = input("输入新范围，如 20000:40000（多个用逗号分隔，留空清空跳跃）: ").strip()
+        ranges = []
+        if raw:
+            for seg in raw.split(","):
+                seg = seg.strip().replace("-", ":")
+                if not re.match(r"^\d{4,5}:\d{4,5}$", seg):
+                    raise RuntimeError(f"格式错误: {seg}，示例 20000:40000")
+                a, b = map(int, seg.split(":"))
+                if not (1000 <= a < b <= 65535):
+                    raise RuntimeError(f"范围无效: {seg}")
+                ranges.append(f"{a}:{b}")
+        bak, _ = apply_bundle("hy2-ports", hy2_ranges_override=ranges, restart=False)
+        replace_hy2_nat(hp, hp, ranges)
+        print(f"OK: Hy2 跳跃范围已更新为 {ranges}（备份: {bak}）\n请更新客户端订阅并确认安全组已放行 UDP 范围。")
+
+
+def menu_reality_sni():
+    sb = load_json(SB_JSON)
+    vl = get_inbound(sb, "vless")
+    cur = vl["tls"]["server_name"]
+    print(f"当前 VLESS-Reality 伪装域名: {cur}")
+    print("常见选项: www.apple.com / addons.mozilla.org / www.microsoft.com")
+    sni = input("输入新域名 (回车取消): ").strip()
+    if not sni:
+        return
+    if not re.match(r"^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$", sni):
+        raise RuntimeError("域名格式不正确")
+    vl["tls"]["server_name"] = sni
+    vl["tls"]["reality"]["handshake"]["server"] = sni
+    bak, _ = apply_bundle("reality-sni", sb_new=sb, restart=True)
+    print(f"OK: Reality 伪装域名已改为 {sni}（备份: {bak}）\n请更新客户端订阅。")
+
+
+def menu_rotate_creds():
+    print("【高危提醒】此操作会为 5 个协议生成各自独立的随机凭据，并可选更换 Reality 密钥与订阅路径。")
+    print("完成后旧连接会断开，你需要在 Clash Verge 和 SFA 中重新导入一次新订阅链接。")
+    if input("确认继续请输入大写 YES: ").strip() != "YES":
+        print("已取消。")
+        return
+    rot_rel = input("同时轮换 Reality 密钥对与 short_id? [Y/n]: ").strip().lower() != "n"
+    rot_sub = input("同时更换随机订阅目录路径? [Y/n]: ").strip().lower() != "n"
+
+    sb = load_json(SB_JSON)
+    gen_uuid = lambda: run([str(SB_BIN), "generate", "uuid"], check=True).stdout.strip()
+
+    vl = get_inbound(sb, "vless")
+    vl["users"][0]["uuid"] = gen_uuid()
+    pbk_new = None
+    if rot_rel:
+        kp = run([str(SB_BIN), "generate", "reality-keypair"], check=True).stdout
+        m_priv = re.search(r"PrivateKey:\s*(\S+)", kp)
+        m_pub = re.search(r"PublicKey:\s*(\S+)", kp)
+        if not m_priv or not m_pub:
+            raise RuntimeError("生成 Reality 密钥对失败")
+        vl["tls"]["reality"]["private_key"] = m_priv.group(1)
+        vl["tls"]["reality"]["short_id"] = [secrets.token_hex(4)]
+        pbk_new = m_pub.group(1)
+
+    vm = get_inbound(sb, "vmess")
+    vm["users"][0]["uuid"] = gen_uuid()
+    vm["transport"]["path"] = f"{secrets.token_hex(12)}-vm"
+
+    hy = get_inbound(sb, "hysteria2")
+    hy["users"][0]["password"] = secrets.token_hex(16)
+    hy["obfs"] = {"type": "salamander", "password": secrets.token_hex(12)}
+
+    tu = get_inbound(sb, "tuic")
+    tu["users"][0]["uuid"] = gen_uuid()
+    tu["users"][0]["password"] = secrets.token_hex(16)
+
+    an = get_inbound(sb, "anytls")
+    an["users"][0]["password"] = secrets.token_hex(16)
+
+    new_tok = secrets.token_hex(12) if rot_sub else None
+    bak, cur_tok = apply_bundle("rotate-creds", sb_new=sb, pbk_new=pbk_new, subtoken_new=new_tok, restart=True)
+    ip = read_text(IP_FILE)
+    sp = read_text(SUBPORT_FILE)
+    print(f"\nOK: 凭据轮换完成并已重启 sing-box（备份: {bak}）")
+    print(f"Clash 新订阅: http://{ip}:{sp}/{cur_tok}/clmi.yaml")
+    print(f"SFA   新订阅: http://{ip}:{sp}/{cur_tok}/sbox.json")
+    print(f"聚合  新订阅: http://{ip}:{sp}/{cur_tok}/jhsub.txt")
+
+
+def menu_service():
+    print("1. 重启 sing-box")
+    print("2. 停止 sing-box")
+    print("3. 查看最近 30 条日志")
+    print("4. 实时跟踪日志 (Ctrl+C 退出)")
+    ch = input("请选择: ").strip()
+    if ch == "1":
+        ok, err = sb_check_path(SB_JSON)
+        if not ok:
+            raise RuntimeError(f"配置校验失败，未重启:\n{err}")
+        run(["systemctl", "restart", "sing-box"], check=True)
+        print("sing-box 状态:", run(["systemctl", "is-active", "sing-box"]).stdout.strip())
+    elif ch == "2":
+        run(["systemctl", "stop", "sing-box"], check=True)
+        print("sing-box 已停止。")
+    elif ch == "3":
+        print(run(["journalctl", "-u", "sing-box", "-n", "30", "--no-pager"]).stdout)
+    elif ch == "4":
+        subprocess.run(["journalctl", "-u", "sing-box", "-f", "-o", "cat"])
+
+
+def menu_update_core():
+    arch_map = {"x86_64": "amd64", "aarch64": "arm64", "arm64": "arm64", "armv7l": "armv7"}
+    arch = arch_map.get(platform.machine())
+    if not arch:
+        raise RuntimeError(f"不支持的架构: {platform.machine()}")
+    cur = run([str(SB_BIN), "version"]).stdout.splitlines()[0]
+    print("当前内核:", cur)
+    ver_in = input("输入目标版本号（如 1.14.10，直接回车获取最新正式版）: ").strip().lstrip("v")
+    api_url = (
+        f"https://api.github.com/repos/SagerNet/sing-box/releases/tags/v{ver_in}"
+        if ver_in else
+        "https://api.github.com/repos/SagerNet/sing-box/releases/latest"
+    )
+    req = urllib.request.Request(api_url, headers={"User-Agent": "sbox-manager/1.0"})
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        rel = json.loads(resp.read().decode("utf-8"))
+    ver = rel["tag_name"].lstrip("v")
+    target_name = f"sing-box-{ver}-linux-{arch}.tar.gz"
+    asset = next((a for a in rel.get("assets") or [] if a.get("name") == target_name), None)
+    if not asset:
+        raise RuntimeError(f"未找到安装包: {target_name}")
+    print(f"准备下载: v{ver} ({target_name})")
+    if input("确认更新? [y/N]: ").strip().lower() != "y":
+        return
+
+    with tempfile.TemporaryDirectory(prefix="sb-up-") as td:
+        tgz = pathlib.Path(td) / target_name
+        dreq = urllib.request.Request(asset["browser_download_url"], headers={"User-Agent": "sbox-manager/1.0"})
+        with urllib.request.urlopen(dreq, timeout=120) as resp:
+            tgz.write_bytes(resp.read())
+        digest = str(asset.get("digest") or "")
+        if digest.startswith("sha256:"):
+            got = hashlib.sha256(tgz.read_bytes()).hexdigest()
+            exp = digest.split(":", 1)[1].lower()
+            if got != exp:
+                raise RuntimeError(f"SHA256 校验失败: got={got} exp={exp}")
+            print("SHA256 校验: OK")
+        else:
+            print("[提示] Release 未附带 digest，跳过自动哈希校验。")
+            if input("是否仍继续安装? [y/N]: ").strip().lower() != "y":
+                return
+
+        with tarfile.open(tgz, "r:gz") as tf:
+            member = next((m for m in tf.getmembers() if m.isfile() and m.name.endswith("/sing-box")), None)
+            if not member:
+                raise RuntimeError("压缩包中未找到 sing-box 可执行文件")
+            data = tf.extractfile(member).read()
+
+    tmp_bin = BASE / ".sing-box.new"
+    try:
+        atomic_write_bytes(tmp_bin, data, 0o755)
+        for name, cfg in (("sb.json", SB_JSON), ("sbox.json", SBOX_JSON)):
+            res = run([str(tmp_bin), "check", "-c", str(cfg)])
+            if res.returncode != 0:
+                raise RuntimeError(f"新内核校验 {name} 未通过，已取消升级:\n{res.stderr or res.stdout}")
+        bak = backup_files("core", [SB_BIN])
+        os.replace(tmp_bin, SB_BIN)
+        run(["systemctl", "restart", "sing-box"])
+        if run(["systemctl", "is-active", "sing-box"]).stdout.strip() != "active":
+            shutil.copy2(bak / "sing-box", SB_BIN)
+            SB_BIN.chmod(0o755)
+            run(["systemctl", "restart", "sing-box"])
+            raise RuntimeError("新内核启动失败，已自动回滚旧版本")
+        print(f"OK: 内核已更新至 v{ver}（未覆盖任何配置文件，旧内核备份: {bak}）")
+    finally:
+        if tmp_bin.exists():
+            tmp_bin.unlink()
+
+
+def update_srs():
+    SRS_DIR.mkdir(parents=True, exist_ok=True)
+    min_sizes = {"geosite-cn.srs": 50000, "geoip-cn.srs": 5000}
+    downloaded = {}
+    for fname, url in SRS_URLS.items():
+        req = urllib.request.Request(url, headers={"User-Agent": "sbox-manager/1.0"})
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            data = resp.read()
+        if len(data) < min_sizes[fname]:
+            raise RuntimeError(f"{fname} 下载体积异常 ({len(data)} 字节)，已中止")
+        downloaded[fname] = data
+    bak = backup_files("srs", [SRS_DIR / k for k in SRS_URLS])
+    for fname, data in downloaded.items():
+        atomic_write_bytes(SRS_DIR / fname, data, 0o644)
+    sp = read_text(SUBPORT_FILE)
+    if sp:
+        for fname in SRS_URLS:
+            print(f"  HTTP {http_status(f'http://127.0.0.1:{sp}/srs/{fname}')}: srs/{fname} ({len(downloaded[fname])} 字节)")
+    print(f"OK: 规则集已更新（备份: {bak}）")
+
+
+def menu_restore():
+    baks = sorted([p for p in BASE.glob("backup-*") if p.is_dir()], reverse=True)
+    if not baks:
+        print("没有找到任何备份目录。")
+        return
+    for i, b in enumerate(baks, 1):
+        files = sorted(f.name for f in b.iterdir() if f.is_file())
+        print(f"{i}. {b.name}  ->  {files}")
+    raw = input("选择要恢复的备份编号 (回车取消): ").strip()
+    if not raw:
+        return
+    bak = baks[int(raw) - 1]
+    files = [f for f in sorted(bak.iterdir()) if f.is_file()]
+    if input(f"确认恢复 {bak.name} 中的 {len(files)} 个文件? 输入 YES: ").strip() != "YES":
+        return
+    need_restart = False
+    for f in files:
+        dst = SELF_BIN if f.name == "sb.orig" else (SRS_DIR / f.name if f.name.endswith(".srs") else BASE / f.name)
+        mode = SENSITIVE_MODES.get(f.name, 0o644)
+        atomic_write_bytes(dst, f.read_bytes(), mode)
+        if f.name in ("sb.json", "sing-box"):
+            need_restart = True
+    if need_restart:
+        ok, err = sb_check_path(SB_JSON)
+        if not ok:
+            raise RuntimeError(f"恢复后 sb.json 校验失败: {err}")
+        run(["systemctl", "restart", "sing-box"], check=True)
+    print(f"OK: 已从 {bak.name} 恢复。")
+
+
+def main():
+    args = sys.argv[1:]
+    if "--check" in args:
+        show_status()
+        return
+    if "--sync" in args:
+        bak, _ = apply_bundle("sync", restart=False)
+        print(f"OK: 已同步客户端配置（备份: {bak}）")
+        return
+    if "--update-srs" in args:
+        update_srs()
+        return
+
+    while True:
+        print("\n================ Sing-box 专属管理脚本 (sb) ================")
+        print(" 1. 全面体检 & 查看订阅链接（只读）")
+        print(" 2. 同步刷新订阅文件 (sb.json -> clmi.yaml / sbox.json / jhsub.txt)")
+        print(" 3. 调整 Hysteria2 跳跃间隔 (hop_interval)")
+        print(" 4. 调整 自动选择 策略（均衡 / 纯TCP / 锁节点 / 测速周期）")
+        print(" 5. 修改协议端口 / Hy2 跳跃端口范围")
+        print(" 6. 修改 VLESS-Reality 伪装域名 (SNI)")
+        print(" 7. 安全轮换凭据（各协议独立随机密钥 + 新订阅路径）")
+        print(" 8. 重启 / 停止 / 查看 sing-box 日志")
+        print(" 9. 安全更新 sing-box 内核（含 SHA256 与配置校验，不覆盖配置）")
+        print("10. 更新本地分流规则集 (geosite-cn / geoip-cn)")
+        print("11. 恢复备份 / 回滚（含原版 sb.orig）")
+        print(" 0. 退出")
+        print("============================================================")
+        try:
+            ch = input("请输入编号 [0-11]: ").strip()
+            if ch == "0":
+                return
+            elif ch == "1":
+                show_status()
+            elif ch == "2":
+                bak, _ = apply_bundle("sync", restart=False)
+                print(f"OK: 已同步生成并校验通过（备份: {bak}）")
+            elif ch == "3":
+                menu_hop_interval()
+            elif ch == "4":
+                menu_tune_auto()
+            elif ch == "5":
+                menu_ports()
+            elif ch == "6":
+                menu_reality_sni()
+            elif ch == "7":
+                menu_rotate_creds()
+            elif ch == "8":
+                menu_service()
+            elif ch == "9":
+                menu_update_core()
+            elif ch == "10":
+                update_srs()
+            elif ch == "11":
+                menu_restore()
+            else:
+                print("无效编号。")
+        except KeyboardInterrupt:
+            print("\n已取消。")
+            return
+        except Exception as e:
+            print(f"[错误] {e}")
+        input("\n按回车返回菜单...")
+
+
+if __name__ == "__main__":
+    main()
+__SB_PYTHON_EOF__
+python3 "$TMP_PY" "$@"
