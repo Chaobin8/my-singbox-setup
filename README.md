@@ -6,7 +6,12 @@
 
 ### 新 VPS 一键部署
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/Chaobin8/my-singbox-setup/main/install.sh)
+read -r -s -p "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: " GH_TOKEN; echo; export GH_TOKEN
+bash <(curl -fsSL \
+  -H "Authorization: Bearer ${GH_TOKEN}" \
+  -H "Accept: application/vnd.github.raw" \
+  "https://api.github.com/repos/Chaobin8/my-singbox-setup/contents/install.sh?ref=main")
+unset GH_TOKEN
 ```
 可选参数：`VPS_IP=你的IP` / `SUB_PORT=10681` / `FORCE=1`
 
