@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-GH_REPO="${GH_REPO:-YOUR_GITHUB_USERNAME/my-singbox-setup}"
+GH_REPO="${GH_REPO:-Chaobin8/my-singbox-setup}"
 GH_BRANCH="${GH_BRANCH:-main}"
 
 [[ "${EUID}" -eq 0 ]] || { echo "请使用 root 权限运行: sudo bash install.sh" >&2; exit 1; }
