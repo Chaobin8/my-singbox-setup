@@ -14,7 +14,7 @@
 
 ### 新 VPS 一键安装
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/Chaobin8/my-singbox-setup/main/install.sh)
+sudo bash <(curl -fsSL https://raw.githubusercontent.com/Chaobin8/my-singbox-setup/main/install.sh)
 ```
 
 最小化系统缺少 `curl` 时先执行：
