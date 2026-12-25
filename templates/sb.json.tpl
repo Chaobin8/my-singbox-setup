@@ -129,7 +129,7 @@
       },
       {
         "outbound": "direct",
-        "network": "udp,tcp"
+        "network": ["udp", "tcp"]
       }
     ]
   }

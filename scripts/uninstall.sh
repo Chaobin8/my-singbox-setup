@@ -31,6 +31,6 @@ if shutil.which("netfilter-persistent"):
     subprocess.run(["netfilter-persistent", "save"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 PY_CLEAN_NAT
 rm -rf /etc/s-box /root/websbox /opt/srs
-rm -f /usr/bin/sb /usr/local/sbin/update-srs.py /etc/srs-sources.json /etc/sysctl.d/99-singbox-tuning.conf /var/log/update-srs.log
+rm -f /usr/bin/sb /usr/local/sbin/sub-server.py /usr/local/sbin/pick_sni.py /usr/local/sbin/update-srs.py /etc/srs-sources.json /etc/sysctl.d/99-singbox-tuning.conf /var/log/update-srs.log
 sysctl --system >/dev/null 2>&1 || true
 echo "OK: 已卸载完成。"

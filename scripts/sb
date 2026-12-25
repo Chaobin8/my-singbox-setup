@@ -343,6 +343,8 @@ def build_synced_clients(sb, sbox_orig, clmi_orig, hop_override=None, hy2_ranges
 
     vm_u = vm["users"][0]
     vm_path = (vm.get("transport") or {}).get("path", "")
+    if vm_path and not vm_path.startswith("/"):
+        vm_path = "/" + vm_path
     vm_tls = vm.get("tls") or {}
     vm_tls_on = bool(vm_tls.get("enabled", False))
     vm_sni = vm_tls.get("server_name", "")
@@ -395,11 +397,13 @@ def build_synced_clients(sb, sbox_orig, clmi_orig, hop_override=None, hy2_ranges
                 ob.pop("obfs", None)
             ob.pop("bbr_profile", None)
             if ranges:
+                ob.pop("server_port", None)
                 ob["server_ports"] = list(ranges)
                 ob["hop_interval"] = f"{hop_sec}s"
             else:
                 ob.pop("server_ports", None)
                 ob.pop("hop_interval", None)
+                ob.pop("hop_interval_max", None)
         elif t == "tuic":
             ob["server"] = server_ipcl
             ob["server_port"] = tu["listen_port"]

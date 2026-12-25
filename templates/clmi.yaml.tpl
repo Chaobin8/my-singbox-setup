@@ -224,6 +224,9 @@ rules:
 - IP-CIDR,91.108.20.0/22,节点选择,no-resolve
 - IP-CIDR,91.108.56.0/22,节点选择,no-resolve
 - IP-CIDR,149.154.160.0/20,节点选择,no-resolve
+- IP-CIDR,91.105.192.0/23,节点选择,no-resolve
+- IP-CIDR,185.76.151.0/24,节点选择,no-resolve
+- IP-CIDR,95.161.64.0/20,节点选择,no-resolve
 - GEOSITE,cn,DIRECT
 - GEOIP,CN,DIRECT,no-resolve
 - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT

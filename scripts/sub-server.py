@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import http.server
 import os
+import re
 import socketserver
 import sys
 
@@ -14,6 +15,8 @@ MIME_TYPES = {
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
+    timeout = 15
+
     def _handle(self, send_body):
         if self.command not in ("GET", "HEAD"):
             self.send_error(405, "Method Not Allowed")
@@ -64,7 +67,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if send_body:
             try:
                 self.wfile.write(data)
-            except BrokenPipeError:
+            except (BrokenPipeError, ConnectionResetError):
                 pass
 
     def do_GET(self):
@@ -86,12 +89,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self._handle(True)
 
     def log_message(self, fmt, *args):
-        sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
+        msg = re.sub(r"(/[0-9a-fA-F]{16,64})/", "/***/", fmt % args)
+        sys.stderr.write("%s - %s\n" % (self.address_string(), msg))
 
 
 class Server(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
+    request_queue_size = 32
 
 
 def main():

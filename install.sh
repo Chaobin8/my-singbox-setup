@@ -109,7 +109,7 @@ else:
 (sbox_dir / "reality_sni.log").write_text(reality_sni + "\n", encoding="utf-8")
 hop_dash = meta["hy2_hop_range"].replace(":", "-")
 
-sub_token, vmess_ws_path = secrets.token_hex(16), secrets.token_hex(12) + "-vm"
+sub_token, vmess_ws_path = secrets.token_hex(16), "/" + secrets.token_hex(12) + "-vm"
 vless_uuid, vmess_uuid, tuic_uuid = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
 hy2_pass, hy2_obfs, tuic_pass, anytls_pass, reality_sid = secrets.token_hex(16), secrets.token_hex(16), secrets.token_hex(16), secrets.token_hex(16), secrets.token_hex(8)
 reality_sids = [reality_sid, secrets.token_hex(8), secrets.token_hex(4)]
@@ -187,6 +187,7 @@ install -m 755 "${REPO_DIR}/scripts/sub-server.py" /usr/local/sbin/sub-server.py
 install -m 755 "${REPO_DIR}/scripts/update-srs.py" /usr/local/sbin/update-srs.py
 install -m 755 "${REPO_DIR}/scripts/pick_sni.py" /usr/local/sbin/pick_sni.py
 install -m 644 "${REPO_DIR}/config/srs-sources.json" /etc/srs-sources.json
+install -m 644 "${REPO_DIR}/config/meta.json" /etc/s-box/meta.json
 install -m 644 "${REPO_DIR}/systemd/sing-box.service" /etc/systemd/system/sing-box.service
 
 echo "[5/7] 拉取 SRS 规则集并配置每日 04:17 自动更新..."
