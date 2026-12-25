@@ -126,8 +126,8 @@ proxies:
   password: __ANYTLS_PASSWORD__
   client-fingerprint: chrome
   udp: true
-  idle-session-check-interval: 30
-  idle-session-timeout: 30
+  idle-session-check-interval: 10
+  idle-session-timeout: 20
   min-idle-session: 1
   sni: www.bing.com
   skip-cert-verify: false
@@ -177,8 +177,8 @@ proxy-groups:
   - 🇯🇵 AnyTLS
   - 🇯🇵 Hysteria2
   url: https://www.gstatic.com/generate_204
-  interval: 120
-  tolerance: 100
+  interval: 300
+  tolerance: 150
   lazy: true
   hidden: false
 - name: GLOBAL

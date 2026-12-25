@@ -8,6 +8,16 @@ net.core.rmem_max = 16777216
 net.core.wmem_max = 16777216
 net.core.rmem_default = 2097152
 net.core.wmem_default = 2097152
+net.ipv4.tcp_rmem = 4096 87380 16777216
+net.ipv4.tcp_wmem = 4096 65536 16777216
+net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_fastopen = 1
+net.ipv4.tcp_keepalive_time = 60
+net.ipv4.tcp_keepalive_intvl = 10
+net.ipv4.tcp_keepalive_probes = 6
+net.core.somaxconn = 4096
+net.ipv4.tcp_max_syn_backlog = 4096
 # Disable IPv6 completely
 net.ipv6.conf.all.disable_ipv6 = 1
 net.ipv6.conf.default.disable_ipv6 = 1

@@ -75,8 +75,7 @@
       "obfs": {
         "type": "salamander",
         "password": "__HY2_OBFS_PASSWORD__"
-      },
-      "bbr_profile": "aggressive"
+      }
     },
     {
       "type": "tuic",

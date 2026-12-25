@@ -161,7 +161,7 @@
       "enabled": true,
       "timeout": "72h"
     },
-    "timeout": "10s",
+    "timeout": "5s",
     "reverse_mapping": true
   },
   "inbounds": [
@@ -172,7 +172,7 @@
         "172.19.0.1/30"
       ],
       "auto_route": true,
-      "strict_route": true,
+      "strict_route": false,
       "mtu": 1360
     }
   ],
@@ -393,8 +393,8 @@
         "🇯🇵 Hysteria2"
       ],
       "url": "https://www.gstatic.com/generate_204",
-      "interval": "2m",
-      "tolerance": 100,
+      "interval": "5m",
+      "tolerance": 150,
       "idle_timeout": "30m",
       "interrupt_exist_connections": false
     },
@@ -421,8 +421,7 @@
         "__HY2_HOP_RANGE__"
       ],
       "hop_interval": "30s",
-      "hop_interval_max": "90s",
-      "bbr_profile": "aggressive"
+      "hop_interval_max": "90s"
     },
     {
       "type": "vless",
@@ -445,7 +444,9 @@
         }
       },
       "tcp_fast_open": false,
-      "tcp_multi_path": false
+      "tcp_multi_path": false,
+      "tcp_keep_alive": "15s",
+      "tcp_keep_alive_interval": "5s"
     },
     {
       "type": "anytls",
@@ -453,8 +454,10 @@
       "server": "__VPS_IP__",
       "server_port": 50805,
       "password": "__ANYTLS_PASSWORD__",
-      "idle_session_check_interval": "30s",
-      "idle_session_timeout": "30s",
+      "idle_session_check_interval": "10s",
+      "idle_session_timeout": "20s",
+      "tcp_keep_alive": "15s",
+      "tcp_keep_alive_interval": "5s",
       "min_idle_session": 1,
       "tls": {
         "enabled": true,
@@ -500,7 +503,9 @@
       "transport": {
         "type": "ws",
         "path": "__VMESS_WS_PATH__"
-      }
+      },
+      "tcp_keep_alive": "15s",
+      "tcp_keep_alive_interval": "5s"
     },
     {
       "type": "direct",

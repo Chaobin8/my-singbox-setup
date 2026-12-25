@@ -3,9 +3,9 @@ set -euo pipefail
 GH_REPO="${GH_REPO:-Chaobin8/my-singbox-setup}"
 GH_BRANCH="${GH_BRANCH:-main}"
 
-[[ "${EUID}" -eq 0 ]] || { echo "请使用 root 权限运行: sudo bash install.sh" >&2; exit 1; }
+[[ "${EUID}" -eq 0 ]] || { echo "请使用 root 权限运行 install.sh" >&2; exit 1; }
 if [[ -d /etc/s-box && "${FORCE:-0}" != "1" ]]; then
-  echo "检测到 /etc/s-box 目录已存在，如需重装请运行: FORCE=1 bash install.sh" >&2
+  echo "检测到 /etc/s-box 目录已存在，如需重装请运行: curl -fsSL https://raw.githubusercontent.com/${GH_REPO}/${GH_BRANCH}/install.sh | FORCE=1 bash" >&2
   exit 1
 fi
 
@@ -96,7 +96,17 @@ sub_port = int(os.environ["SUB_PORT"])
 assert 1 <= sub_port <= 65535, f"无效订阅端口: {sub_port}"
 meta = json.loads((repo / "config" / "meta.json").read_text("utf-8"))
 sb_bin, tls_sni = sbox_dir / "sing-box", meta.get("tls_sni") or "www.bing.com"
-reality_sni = meta.get("reality_sni") or "addons.mozilla.org"
+reality_sni = meta.get("reality_sni") or "updates.cdn-apple.com"
+if os.environ.get("REALITY_SNI", "").strip():
+    reality_sni = os.environ["REALITY_SNI"].strip()
+    print(f"使用指定伪装域名: {reality_sni}")
+else:
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("pick_sni", repo / "scripts" / "pick_sni.py")
+    pick_sni = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(pick_sni)
+    reality_sni, _rows = pick_sni.choose(meta)
+(sbox_dir / "reality_sni.log").write_text(reality_sni + "\n", encoding="utf-8")
 hop_dash = meta["hy2_hop_range"].replace(":", "-")
 
 sub_token, vmess_ws_path = secrets.token_hex(16), secrets.token_hex(12) + "-vm"
@@ -147,7 +157,7 @@ for fn, val in [("server_ip.log", vps_ip), ("server_ipcl.log", vps_ip), ("subpor
 tags = {ob.get("type"): ob.get("tag", ob.get("type")) for ob in sbox_cfg.get("outbounds", [])}
 p_map, q = meta["ports"], lambda s: urllib.parse.quote(str(s), safe="")
 vm_path = (next((ib for ib in sb_cfg.get("inbounds", []) if ib.get("type") == "vmess"), {}).get("transport") or {}).get("path", "")
-vl_uri = f"vless://{q(vless_uuid)}@{vps_ip}:{p_map['vless']}?encryption=none&flow=xtls-rprx-vision&security=reality&sni={q(meta['reality_sni'])}&fp=chrome&pbk={q(reality_pub)}&sid={q(reality_sid)}&type=tcp&headerType=none#{q(tags.get('vless', 'VLESS'))}"
+vl_uri = f"vless://{q(vless_uuid)}@{vps_ip}:{p_map['vless']}?encryption=none&flow=xtls-rprx-vision&security=reality&sni={q(reality_sni)}&fp=chrome&pbk={q(reality_pub)}&sid={q(reality_sid)}&type=tcp&headerType=none#{q(tags.get('vless', 'VLESS'))}"
 vm_uri = "vmess://" + base64.b64encode(json.dumps({"v": "2", "ps": tags.get("vmess", "VMess"), "add": vps_ip, "port": str(p_map["vmess"]), "id": vmess_uuid, "aid": "0", "net": "ws", "type": "none", "host": "", "path": vm_path, "tls": "", "sni": ""}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).decode("ascii")
 hy2_uri = f"hysteria2://{q(hy2_pass)}@{vps_ip}:{p_map['hysteria2']}?security=tls&alpn=h3&insecure=0&allowInsecure=0&sni={q(tls_sni)}&pinSHA256={fp_raw}&mport={hop_dash}&obfs=salamander&obfs-password={q(hy2_obfs)}#{q(tags.get('hysteria2', 'Hysteria2'))}"
 tu_uri = f"tuic://{q(tuic_uuid)}:{q(tuic_pass)}@{vps_ip}:{p_map['tuic']}?congestion_control=bbr&udp_relay_mode=native&alpn=h3&sni={q(tls_sni)}&insecure=0&allowInsecure=0&pinSHA256={fp_raw}#{q(tags.get('tuic', 'TUIC5'))}"
@@ -175,6 +185,7 @@ install -m 755 "${REPO_DIR}/scripts/sb" /usr/bin/sb
 install -m 700 "${REPO_DIR}/scripts/sb" /etc/s-box/sb.custom.bak
 install -m 755 "${REPO_DIR}/scripts/sub-server.py" /usr/local/sbin/sub-server.py
 install -m 755 "${REPO_DIR}/scripts/update-srs.py" /usr/local/sbin/update-srs.py
+install -m 755 "${REPO_DIR}/scripts/pick_sni.py" /usr/local/sbin/pick_sni.py
 install -m 644 "${REPO_DIR}/config/srs-sources.json" /etc/srs-sources.json
 install -m 644 "${REPO_DIR}/systemd/sing-box.service" /etc/systemd/system/sing-box.service
 

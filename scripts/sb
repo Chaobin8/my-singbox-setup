@@ -358,6 +358,8 @@ def build_synced_clients(sb, sbox_orig, clmi_orig, hop_override=None, hy2_ranges
     for ob in sbox.get("outbounds") or []:
         t = ob.get("type")
         if t == "vless":
+            ob["tcp_keep_alive"] = "15s"
+            ob["tcp_keep_alive_interval"] = "5s"
             ob["server"] = server_ipcl
             ob["server_port"] = vl["listen_port"]
             ob["uuid"] = vl_u["uuid"]
@@ -366,6 +368,8 @@ def build_synced_clients(sb, sbox_orig, clmi_orig, hop_override=None, hy2_ranges
             ob["tls"]["reality"]["public_key"] = public_key
             ob["tls"]["reality"]["short_id"] = vl_sid
         elif t == "vmess":
+            ob["tcp_keep_alive"] = "15s"
+            ob["tcp_keep_alive_interval"] = "5s"
             ob["server"] = server_ipcl
             ob["server_port"] = vm["listen_port"]
             ob["uuid"] = vm_u["uuid"]
@@ -389,6 +393,7 @@ def build_synced_clients(sb, sbox_orig, clmi_orig, hop_override=None, hy2_ranges
                 ob["obfs"] = {"type": "salamander", "password": hy_obfs["password"]}
             else:
                 ob.pop("obfs", None)
+            ob.pop("bbr_profile", None)
             if ranges:
                 ob["server_ports"] = list(ranges)
                 ob["hop_interval"] = f"{hop_sec}s"
@@ -408,6 +413,10 @@ def build_synced_clients(sb, sbox_orig, clmi_orig, hop_override=None, hy2_ranges
             else:
                 ob["tls"].pop("certificate", None)
         elif t == "anytls":
+            ob["tcp_keep_alive"] = "15s"
+            ob["tcp_keep_alive_interval"] = "5s"
+            ob["idle_session_check_interval"] = "10s"
+            ob["idle_session_timeout"] = "20s"
             ob["server"] = server_ipcl
             ob["server_port"] = an["listen_port"]
             ob["password"] = an_pw
@@ -475,6 +484,8 @@ def build_synced_clients(sb, sbox_orig, clmi_orig, hop_override=None, hy2_ranges
             else:
                 px.pop("fingerprint", None)
         elif t == "anytls":
+            px["idle-session-check-interval"] = 10
+            px["idle-session-timeout"] = 20
             px["server"] = server_ipcl
             px["port"] = an["listen_port"]
             px["password"] = an_pw
@@ -764,10 +775,18 @@ def menu_reality_sni():
     vl = get_inbound(sb, "vless")
     cur = vl["tls"]["server_name"]
     print(f"当前 VLESS-Reality 伪装域名: {cur}")
-    print("常见选项: www.apple.com / addons.mozilla.org / www.microsoft.com")
-    sni = input("输入新域名 (回车取消): ").strip()
+    print("输入域名手动指定，或输入 auto 对冷门域名做 10 轮测速后自动选择。回车取消。")
+    sni = input("域名或 auto: ").strip()
     if not sni:
         return
+    if sni.lower() == "auto":
+        proc = run(["python3", "/usr/local/sbin/pick_sni.py"], check=False)
+        if proc.stderr:
+            print(proc.stderr, end="" if proc.stderr.endswith("\n") else "\n")
+        sni = (proc.stdout or "").strip().splitlines()[-1] if proc.returncode == 0 else ""
+        if not sni:
+            raise RuntimeError("自动测速失败。确认已安装 /usr/local/sbin/pick_sni.py")
+        print(f"测速选中: {sni}")
     if not re.match(r"^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$", sni):
         raise RuntimeError("域名格式不正确")
     vl["tls"]["server_name"] = sni
