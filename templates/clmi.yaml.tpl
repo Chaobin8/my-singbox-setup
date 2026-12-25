@@ -114,7 +114,7 @@ proxies:
   tls: true
   udp: true
   flow: xtls-rprx-vision
-  servername: addons.mozilla.org
+  servername: __REALITY_SNI__
   client-fingerprint: chrome
   reality-opts:
     public-key: __REALITY_PUBLIC_KEY__

@@ -4,8 +4,8 @@ GH_REPO="${GH_REPO:-Chaobin8/my-singbox-setup}"
 GH_BRANCH="${GH_BRANCH:-main}"
 
 [[ "${EUID}" -eq 0 ]] || { echo "请使用 root 权限运行: sudo bash install.sh" >&2; exit 1; }
-if [[ -f /etc/s-box/sb.json && "${FORCE:-0}" != "1" ]]; then
-  echo "检测到 /etc/s-box/sb.json 已存在，如需重装请运行: FORCE=1 bash install.sh" >&2
+if [[ -d /etc/s-box && "${FORCE:-0}" != "1" ]]; then
+  echo "检测到 /etc/s-box 目录已存在，如需重装请运行: FORCE=1 bash install.sh" >&2
   exit 1
 fi
 
@@ -26,7 +26,7 @@ if command -v debconf-set-selections >/dev/null 2>&1; then
   echo "iptables-persistent iptables-persistent/autosave_v6 boolean true" | debconf-set-selections
 fi
 apt-get update -qq
-apt-get install -y -qq curl tar openssl python3 python3-yaml busybox ca-certificates cron iptables iptables-persistent netfilter-persistent iproute2
+apt-get install -y -qq curl tar openssl python3 python3-yaml ca-certificates cron iptables iptables-persistent netfilter-persistent iproute2
 
 SCRIPT_DIR=""
 if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
@@ -70,7 +70,6 @@ if [[ -z "${VPS_IP:-}" ]]; then
 fi
 [[ -n "${VPS_IP:-}" ]] || { echo "无法自动获取 IPv4，请指定 VPS_IP=你的IP" >&2; exit 1; }
 export VPS_IP
-export BUSYBOX_BIN="$(command -v busybox)"
 
 if [[ -d /etc/s-box && "${FORCE:-0}" == "1" ]]; then
   BAK="/etc/s-box-backup-$(date +%Y%m%d-%H%M%S)"
@@ -97,9 +96,10 @@ sub_port = int(os.environ["SUB_PORT"])
 assert 1 <= sub_port <= 65535, f"无效订阅端口: {sub_port}"
 meta = json.loads((repo / "config" / "meta.json").read_text("utf-8"))
 sb_bin, tls_sni = sbox_dir / "sing-box", meta.get("tls_sni") or "www.bing.com"
+reality_sni = meta.get("reality_sni") or "addons.mozilla.org"
 hop_dash = meta["hy2_hop_range"].replace(":", "-")
 
-sub_token, vmess_ws_path = secrets.token_hex(6), secrets.token_hex(12) + "-vm"
+sub_token, vmess_ws_path = secrets.token_hex(8), secrets.token_hex(12) + "-vm"
 vless_uuid, vmess_uuid, tuic_uuid = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
 hy2_pass, hy2_obfs, tuic_pass, anytls_pass, reality_sid = secrets.token_hex(12), secrets.token_hex(12), secrets.token_hex(12), secrets.token_hex(12), secrets.token_hex(8)
 kp = subprocess.check_output([str(sb_bin), "generate", "reality-keypair"], text=True)
@@ -113,7 +113,7 @@ fp_raw = subprocess.check_output(["openssl", "x509", "-noout", "-fingerprint", "
 fp_clmi = fp_raw.upper() if meta.get("fp_upper", False) else fp_raw
 fp_clmi = ":".join(fp_clmi[i:i+2] for i in range(0, len(fp_clmi), 2)) if meta.get("fp_colon", False) else fp_clmi
 
-repl = {"__VPS_IP__": vps_ip, "__SUB_PORT__": str(sub_port), "__SUB_TOKEN__": sub_token, "__VLESS_UUID__": vless_uuid, "__REALITY_PRIVATE_KEY__": reality_priv, "__REALITY_PUBLIC_KEY__": reality_pub, "__REALITY_SHORT_ID__": reality_sid, "__VMESS_UUID__": vmess_uuid, "__VMESS_WS_PATH__": vmess_ws_path, "__HY2_PASSWORD__": hy2_pass, "__HY2_OBFS_PASSWORD__": hy2_obfs, "__TUIC_UUID__": tuic_uuid, "__TUIC_PASSWORD__": tuic_pass, "__ANYTLS_PASSWORD__": anytls_pass, "__CERT_SHA256_FP__": fp_clmi}
+repl = {"__VPS_IP__": vps_ip, "__SUB_PORT__": str(sub_port), "__SUB_TOKEN__": sub_token, "__VLESS_UUID__": vless_uuid, "__REALITY_PRIVATE_KEY__": reality_priv, "__REALITY_PUBLIC_KEY__": reality_pub, "__REALITY_SHORT_ID__": reality_sid, "__REALITY_SNI__": reality_sni, "__VMESS_UUID__": vmess_uuid, "__VMESS_WS_PATH__": vmess_ws_path, "__HY2_PASSWORD__": hy2_pass, "__HY2_OBFS_PASSWORD__": hy2_obfs, "__TUIC_UUID__": tuic_uuid, "__TUIC_PASSWORD__": tuic_pass, "__ANYTLS_PASSWORD__": anytls_pass, "__CERT_SHA256_FP__": fp_clmi}
 def render(obj):
     if isinstance(obj, dict): return {k: render(v) for k, v in obj.items()}
     if isinstance(obj, list): return [render(v) for v in obj]
@@ -160,13 +160,14 @@ for old in list(wb.iterdir()): shutil.rmtree(old) if old.is_dir() and not old.is
 (wb / sub_token).mkdir(parents=True, exist_ok=True)
 for fn in ("sbox.json", "clmi.yaml", "jhsub.txt"): (wb / sub_token / fn).symlink_to(sbox_dir / fn)
 (wb / "srs").symlink_to("/opt/srs")
-svc_txt = (repo / "systemd" / "sbox-sub.service").read_text("utf-8").replace("__SUB_PORT__", str(sub_port)).replace("/usr/bin/busybox", os.environ["BUSYBOX_BIN"])
+svc_txt = (repo / "systemd" / "sbox-sub.service").read_text("utf-8").replace("__SUB_PORT__", str(sub_port))
 pathlib.Path("/etc/systemd/system/sbox-sub.service").write_text(svc_txt, "utf-8")
 PY_DEPLOY
 
-echo "[4/7] 安装管理脚本 sb、SRS 更新脚本与服务..."
+echo "[4/7] 安装管理脚本 sb、订阅服务、SRS 更新脚本与服务..."
 install -m 755 "${REPO_DIR}/scripts/sb" /usr/bin/sb
 install -m 700 "${REPO_DIR}/scripts/sb" /etc/s-box/sb.custom.bak
+install -m 755 "${REPO_DIR}/scripts/sub-server.py" /usr/local/sbin/sub-server.py
 install -m 755 "${REPO_DIR}/scripts/update-srs.py" /usr/local/sbin/update-srs.py
 install -m 644 "${REPO_DIR}/config/srs-sources.json" /etc/srs-sources.json
 install -m 644 "${REPO_DIR}/systemd/sing-box.service" /etc/systemd/system/sing-box.service

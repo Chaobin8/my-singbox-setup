@@ -18,11 +18,11 @@
       ],
       "tls": {
         "enabled": true,
-        "server_name": "addons.mozilla.org",
+        "server_name": "__REALITY_SNI__",
         "reality": {
           "enabled": true,
           "handshake": {
-            "server": "addons.mozilla.org",
+            "server": "__REALITY_SNI__",
             "server_port": 443
           },
           "private_key": "__REALITY_PRIVATE_KEY__",

@@ -4,7 +4,7 @@ After=network.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/busybox httpd -f -p __SUB_PORT__ -h /root/websbox
+ExecStart=/usr/bin/python3 /usr/local/sbin/sub-server.py __SUB_PORT__ /root/websbox
 Restart=always
 RestartSec=3
 

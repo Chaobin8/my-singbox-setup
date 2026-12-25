@@ -436,7 +436,7 @@
       "flow": "xtls-rprx-vision",
       "tls": {
         "enabled": true,
-        "server_name": "addons.mozilla.org",
+        "server_name": "__REALITY_SNI__",
         "utls": {
           "enabled": true,
           "fingerprint": "chrome"
