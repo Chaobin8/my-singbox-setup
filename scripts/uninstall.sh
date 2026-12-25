@@ -19,7 +19,7 @@ sb_p = pathlib.Path("/etc/s-box/sb.json")
 if not sb_p.exists(): raise SystemExit(0)
 hy_port = next((str(ib.get("listen_port")) for ib in json.loads(sb_p.read_text("utf-8")).get("inbounds", []) if ib.get("type") == "hysteria2"), None)
 if not hy_port: raise SystemExit(0)
-for cmd in ("iptables", "ip6tables"):
+for cmd in ("iptables",):
     if not shutil.which(cmd): continue
     for ln in subprocess.run([cmd, "-t", "nat", "-S", "PREROUTING"], capture_output=True, text=True).stdout.splitlines():
         if "REDIRECT" in ln and f"--to-ports {hy_port}" in ln:

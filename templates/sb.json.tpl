@@ -8,7 +8,7 @@
     {
       "type": "vless",
       "tag": "vless-sb",
-      "listen": "::",
+      "listen": "0.0.0.0",
       "listen_port": 443,
       "users": [
         {
@@ -35,7 +35,7 @@
     {
       "type": "vmess",
       "tag": "vmess-sb",
-      "listen": "::",
+      "listen": "0.0.0.0",
       "listen_port": 2095,
       "users": [
         {
@@ -56,7 +56,7 @@
     {
       "type": "hysteria2",
       "tag": "hy2-sb",
-      "listen": "::",
+      "listen": "0.0.0.0",
       "listen_port": 8443,
       "users": [
         {
@@ -75,12 +75,13 @@
       "obfs": {
         "type": "salamander",
         "password": "__HY2_OBFS_PASSWORD__"
-      }
+      },
+      "bbr_profile": "aggressive"
     },
     {
       "type": "tuic",
       "tag": "tuic5-sb",
-      "listen": "::",
+      "listen": "0.0.0.0",
       "listen_port": 52878,
       "users": [
         {
@@ -101,7 +102,7 @@
     {
       "type": "anytls",
       "tag": "anytls-sb",
-      "listen": "::",
+      "listen": "0.0.0.0",
       "listen_port": 50805,
       "users": [
         {

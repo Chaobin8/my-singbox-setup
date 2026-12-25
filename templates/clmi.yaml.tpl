@@ -94,7 +94,7 @@ proxies:
   type: hysteria2
   server: __VPS_IP__
   port: 8443
-  ports: 20000-40000
+  ports: __HY2_HOP_RANGE_DASH__
   hop-interval: 30
   password: __HY2_PASSWORD__
   obfs: salamander
@@ -173,9 +173,9 @@ proxy-groups:
 - name: 自动选择
   type: url-test
   proxies:
-  - 🇯🇵 Hysteria2
   - 🇯🇵 VLESS
   - 🇯🇵 AnyTLS
+  - 🇯🇵 Hysteria2
   url: https://www.gstatic.com/generate_204
   interval: 120
   tolerance: 100
@@ -200,9 +200,6 @@ rules:
 - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
 - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve
 - IP-CIDR,169.254.0.0/16,DIRECT,no-resolve
-- IP-CIDR6,::1/128,DIRECT,no-resolve
-- IP-CIDR6,fc00::/7,DIRECT,no-resolve
-- IP-CIDR6,fe80::/10,DIRECT,no-resolve
 - GEOSITE,private,DIRECT
 - IP-CIDR,__VPS_IP__/32,DIRECT,no-resolve
 - AND,((NETWORK,UDP),(DST-PORT,123)),DIRECT

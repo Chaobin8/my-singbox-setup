@@ -99,21 +99,22 @@ sb_bin, tls_sni = sbox_dir / "sing-box", meta.get("tls_sni") or "www.bing.com"
 reality_sni = meta.get("reality_sni") or "addons.mozilla.org"
 hop_dash = meta["hy2_hop_range"].replace(":", "-")
 
-sub_token, vmess_ws_path = secrets.token_hex(8), secrets.token_hex(12) + "-vm"
+sub_token, vmess_ws_path = secrets.token_hex(16), secrets.token_hex(12) + "-vm"
 vless_uuid, vmess_uuid, tuic_uuid = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
-hy2_pass, hy2_obfs, tuic_pass, anytls_pass, reality_sid = secrets.token_hex(12), secrets.token_hex(12), secrets.token_hex(12), secrets.token_hex(12), secrets.token_hex(8)
+hy2_pass, hy2_obfs, tuic_pass, anytls_pass, reality_sid = secrets.token_hex(16), secrets.token_hex(16), secrets.token_hex(16), secrets.token_hex(16), secrets.token_hex(8)
+reality_sids = [reality_sid, secrets.token_hex(8), secrets.token_hex(4)]
 kp = subprocess.check_output([str(sb_bin), "generate", "reality-keypair"], text=True)
 reality_priv, reality_pub = re.search(r"PrivateKey:\s*(\S+)", kp).group(1), re.search(r"PublicKey:\s*(\S+)", kp).group(1)
 
 cert_p, key_p = sbox_dir / "cert.pem", sbox_dir / "private.key"
-subprocess.run(["openssl", "req", "-x509", "-nodes", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-keyout", str(key_p), "-out", str(cert_p), "-sha256", "-days", "3650", "-subj", f"/CN={tls_sni}", "-addext", f"subjectAltName=DNS:{tls_sni}", "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,digitalSignature,keyCertSign", "-addext", "extendedKeyUsage=serverAuth"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+subprocess.run(["openssl", "req", "-x509", "-nodes", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-keyout", str(key_p), "-out", str(cert_p), "-sha256", "-days", "3650", "-subj", f"/CN={tls_sni}", "-addext", f"subjectAltName=DNS:{tls_sni}", "-addext", "basicConstraints=critical,CA:FALSE", "-addext", "keyUsage=critical,digitalSignature,keyEncipherment", "-addext", "extendedKeyUsage=serverAuth"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 key_p.chmod(0o600); cert_p.chmod(0o644)
 cert_lines = cert_p.read_text("utf-8").strip().splitlines()
 fp_raw = subprocess.check_output(["openssl", "x509", "-noout", "-fingerprint", "-sha256", "-in", str(cert_p)], text=True).strip().split("=", 1)[1].strip().replace(":", "").lower()
 fp_clmi = fp_raw.upper() if meta.get("fp_upper", False) else fp_raw
 fp_clmi = ":".join(fp_clmi[i:i+2] for i in range(0, len(fp_clmi), 2)) if meta.get("fp_colon", False) else fp_clmi
 
-repl = {"__VPS_IP__": vps_ip, "__SUB_PORT__": str(sub_port), "__SUB_TOKEN__": sub_token, "__VLESS_UUID__": vless_uuid, "__REALITY_PRIVATE_KEY__": reality_priv, "__REALITY_PUBLIC_KEY__": reality_pub, "__REALITY_SHORT_ID__": reality_sid, "__REALITY_SNI__": reality_sni, "__VMESS_UUID__": vmess_uuid, "__VMESS_WS_PATH__": vmess_ws_path, "__HY2_PASSWORD__": hy2_pass, "__HY2_OBFS_PASSWORD__": hy2_obfs, "__TUIC_UUID__": tuic_uuid, "__TUIC_PASSWORD__": tuic_pass, "__ANYTLS_PASSWORD__": anytls_pass, "__CERT_SHA256_FP__": fp_clmi}
+repl = {"__VPS_IP__": vps_ip, "__SUB_PORT__": str(sub_port), "__SUB_TOKEN__": sub_token, "__VLESS_UUID__": vless_uuid, "__REALITY_PRIVATE_KEY__": reality_priv, "__REALITY_PUBLIC_KEY__": reality_pub, "__REALITY_SHORT_ID__": reality_sid, "__REALITY_SNI__": reality_sni, "__VMESS_UUID__": vmess_uuid, "__VMESS_WS_PATH__": vmess_ws_path, "__HY2_PASSWORD__": hy2_pass, "__HY2_OBFS_PASSWORD__": hy2_obfs, "__TUIC_UUID__": tuic_uuid, "__TUIC_PASSWORD__": tuic_pass, "__ANYTLS_PASSWORD__": anytls_pass, "__CERT_SHA256_FP__": fp_clmi, "__HY2_HOP_RANGE__": meta["hy2_hop_range"], "__HY2_HOP_RANGE_DASH__": hop_dash}
 def render(obj):
     if isinstance(obj, dict): return {k: render(v) for k, v in obj.items()}
     if isinstance(obj, list): return [render(v) for v in obj]
@@ -123,6 +124,11 @@ def render(obj):
     return obj
 
 sb_cfg = render(json.loads((repo / "templates" / "sb.json.tpl").read_text("utf-8")))
+# Inject multiple Reality short_ids
+for ib in sb_cfg.get("inbounds", []):
+    if ib.get("type") == "vless" and ib.get("tls", {}).get("reality"):
+        ib["tls"]["reality"]["short_id"] = reality_sids
+        break
 sbox_cfg = render(json.loads((repo / "templates" / "sbox.json.tpl").read_text("utf-8")))
 clmi_cfg = render(yaml.safe_load((repo / "templates" / "clmi.yaml.tpl").read_text("utf-8")))
 sb_txt, sbox_txt = json.dumps(sb_cfg, indent=2, ensure_ascii=False) + "\n", json.dumps(sbox_cfg, indent=2, ensure_ascii=False) + "\n"
@@ -144,8 +150,8 @@ vm_path = (next((ib for ib in sb_cfg.get("inbounds", []) if ib.get("type") == "v
 vl_uri = f"vless://{q(vless_uuid)}@{vps_ip}:{p_map['vless']}?encryption=none&flow=xtls-rprx-vision&security=reality&sni={q(meta['reality_sni'])}&fp=chrome&pbk={q(reality_pub)}&sid={q(reality_sid)}&type=tcp&headerType=none#{q(tags.get('vless', 'VLESS'))}"
 vm_uri = "vmess://" + base64.b64encode(json.dumps({"v": "2", "ps": tags.get("vmess", "VMess"), "add": vps_ip, "port": str(p_map["vmess"]), "id": vmess_uuid, "aid": "0", "net": "ws", "type": "none", "host": "", "path": vm_path, "tls": "", "sni": ""}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).decode("ascii")
 hy2_uri = f"hysteria2://{q(hy2_pass)}@{vps_ip}:{p_map['hysteria2']}?security=tls&alpn=h3&insecure=0&allowInsecure=0&sni={q(tls_sni)}&pinSHA256={fp_raw}&mport={hop_dash}&obfs=salamander&obfs-password={q(hy2_obfs)}#{q(tags.get('hysteria2', 'Hysteria2'))}"
-tu_uri = f"tuic://{q(tuic_uuid)}:{q(tuic_pass)}@{vps_ip}:{p_map['tuic']}?congestion_control=bbr&udp_relay_mode=native&alpn=h3&sni={q(tls_sni)}&insecure=1&allowInsecure=1#{q(tags.get('tuic', 'TUIC5'))}"
-an_uri = f"anytls://{q(anytls_pass)}@{vps_ip}:{p_map['anytls']}?sni={q(tls_sni)}&insecure=1&allowInsecure=1#{q(tags.get('anytls', 'AnyTLS'))}"
+tu_uri = f"tuic://{q(tuic_uuid)}:{q(tuic_pass)}@{vps_ip}:{p_map['tuic']}?congestion_control=bbr&udp_relay_mode=native&alpn=h3&sni={q(tls_sni)}&insecure=0&allowInsecure=0&pinSHA256={fp_raw}#{q(tags.get('tuic', 'TUIC5'))}"
+an_uri = f"anytls://{q(anytls_pass)}@{vps_ip}:{p_map['anytls']}?sni={q(tls_sni)}&insecure=0&allowInsecure=0&pinSHA256={fp_raw}#{q(tags.get('anytls', 'AnyTLS'))}"
 for fn, val in [("vl_reality.txt", vl_uri), ("vm_ws.txt", vm_uri), ("hy2.txt", hy2_uri), ("tuic5.txt", tu_uri), ("an.txt", an_uri)]:
     (sbox_dir / fn).write_text(val + "\n", "utf-8")
 (sbox_dir / "jhsub.txt").write_text("\n".join([vl_uri, vm_uri, hy2_uri, tu_uri, an_uri]) + "\n", "utf-8")
@@ -182,7 +188,6 @@ bash "${REPO_DIR}/scripts/bbr.sh"
 IFACE="$(ip -4 route show default | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')"
 [[ -n "${IFACE}" ]] || { echo "未检测到默认出口网卡" >&2; exit 1; }
 iptables -t nat -C PREROUTING -i "${IFACE}" -p udp --dport "${HOP_RANGE}" -j REDIRECT --to-ports "${HY2_PORT}" 2>/dev/null || iptables -t nat -A PREROUTING -i "${IFACE}" -p udp --dport "${HOP_RANGE}" -j REDIRECT --to-ports "${HY2_PORT}"
-command -v ip6tables >/dev/null 2>&1 && { ip6tables -t nat -C PREROUTING -i "${IFACE}" -p udp --dport "${HOP_RANGE}" -j REDIRECT --to-ports "${HY2_PORT}" 2>/dev/null || ip6tables -t nat -A PREROUTING -i "${IFACE}" -p udp --dport "${HOP_RANGE}" -j REDIRECT --to-ports "${HY2_PORT}" 2>/dev/null || true; }
 netfilter-persistent save >/dev/null 2>&1 || true
 
 echo "[7/7] 启动服务..."

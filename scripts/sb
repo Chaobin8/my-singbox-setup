@@ -215,13 +215,12 @@ def get_nat_rules(cmd, target_port):
 
 def get_hy2_ranges(hy2_port):
     v4 = [r for _, r in get_nat_rules("iptables", hy2_port)]
-    v6 = [r for _, r in get_nat_rules("ip6tables", hy2_port)]
-    return sorted(set(v4 or v6))
+    return sorted(set(v4))
 
 
 def replace_hy2_nat(old_port, new_port, ranges):
     iface = get_default_iface()
-    for cmd in ("iptables", "ip6tables"):
+    for cmd in ("iptables",):
         if not shutil.which(cmd):
             continue
         for raw, _ in get_nat_rules(cmd, old_port):
@@ -233,10 +232,8 @@ def replace_hy2_nat(old_port, new_port, ranges):
                 cmd, "-t", "nat", "-A", "PREROUTING", "-i", iface,
                 "-p", "udp", "--dport", rng, "-j", "REDIRECT", "--to-ports", str(new_port),
             ])
-            if res.returncode != 0 and cmd == "iptables":
+            if res.returncode != 0:
                 raise RuntimeError(f"iptables 规则添加失败: {res.stderr.strip()}")
-            if res.returncode != 0 and cmd == "ip6tables":
-                print(f"[提示] ip6tables 跳过 ({res.stderr.strip()})")
     if shutil.which("netfilter-persistent"):
         run(["netfilter-persistent", "save"])
     elif shutil.which("service"):
@@ -513,16 +510,18 @@ def build_synced_clients(sb, sbox_orig, clmi_orig, hop_override=None, hy2_ranges
         hy_q.append("obfs=salamander")
         hy_q.append(f"obfs-password={q(hy_obfs['password'])}")
     links["hysteria2"] = f"hysteria2://{q(hy_pw)}@{server_ip}:{hy_port}?{'&'.join(hy_q)}#{q(tags['hysteria2'])}"
-    tu_ins = 1 if tu_ss else 0
+    tu_ins = 0
+    tu_extra = f"&pinSHA256={tu_sha}" if tu_ss and tu_sha else ""
     links["tuic"] = (
         f"tuic://{q(tu_u['uuid'])}:{q(tu_u['password'])}@{server_ip}:{tu['listen_port']}"
         f"?congestion_control={q(tu_cc)}&udp_relay_mode=native&alpn=h3"
-        f"&sni={q(tu_sni)}&insecure={tu_ins}&allowInsecure={tu_ins}#{q(tags['tuic'])}"
+        f"&sni={q(tu_sni)}&insecure={tu_ins}&allowInsecure={tu_ins}{tu_extra}#{q(tags['tuic'])}"
     )
-    an_ins = 1 if an_ss else 0
+    an_ins = 0
+    an_extra = f"&pinSHA256={an_sha}" if an_ss and an_sha else ""
     links["anytls"] = (
         f"anytls://{q(an_pw)}@{server_ip}:{an['listen_port']}"
-        f"?sni={q(an_sni)}&insecure={an_ins}&allowInsecure={an_ins}#{q(tags['anytls'])}"
+        f"?sni={q(an_sni)}&insecure={an_ins}&allowInsecure={an_ins}{an_extra}#{q(tags['anytls'])}"
     )
     return sbox, clmi, links, sha_hex
 
@@ -610,7 +609,6 @@ def show_status():
     if hy:
         hp = hy["listen_port"]
         print("  Hy2 NAT v4:", [r for _, r in get_nat_rules("iptables", hp)])
-        print("  Hy2 NAT v6:", [r for _, r in get_nat_rules("ip6tables", hp)])
         s_hy = next((o for o in sbox["outbounds"] if o.get("type") == "hysteria2"), {})
         c_hy = next((x for x in clmi["proxies"] if x.get("type") == "hysteria2"), {})
         print(f"  hop_interval: sbox={s_hy.get('hop_interval')} | clmi={c_hy.get('hop-interval')}s")
@@ -672,10 +670,10 @@ def menu_tune_auto():
     c_auto = next(g for g in clmi["proxy-groups"] if g.get("type") == "url-test")
     c_sel = next(g for g in clmi["proxy-groups"] if g.get("name") == "节点选择")
 
-    print("1. 均衡自动选择 (Hysteria2 + VLESS + AnyTLS)")
+    print("1. 推荐自动选择 (VLESS + AnyTLS + Hysteria2，TCP 优先)")
     print("2. 稳定纯 TCP 自动选择 (VLESS + AnyTLS，避开 UDP 限速)")
     print("3. 默认锁死 VLESS（保留其余节点供手动切换）")
-    print("4. 默认锁死 Hysteria2（保留其余节点供手动切换）")
+    print("4. 默认锁死 AnyTLS（保留其余节点供手动切换）")
     print("5. 调整测速间隔 (interval) 与容差 (tolerance)")
     print("0. 返回")
     ch = input("请选择: ").strip()
@@ -685,7 +683,7 @@ def menu_tune_auto():
         return [item] + rest
 
     if ch == "1":
-        nodes = [tags["hysteria2"], tags["vless"], tags["anytls"]]
+        nodes = [tags["vless"], tags["anytls"], tags["hysteria2"]]
         s_auto["outbounds"] = nodes
         c_auto["proxies"] = list(nodes)
         s_sel["default"] = "自动选择"
@@ -700,8 +698,8 @@ def menu_tune_auto():
         s_sel["default"] = tags["vless"]
         c_sel["proxies"] = move_first(c_sel["proxies"], tags["vless"])
     elif ch == "4":
-        s_sel["default"] = tags["hysteria2"]
-        c_sel["proxies"] = move_first(c_sel["proxies"], tags["hysteria2"])
+        s_sel["default"] = tags["anytls"]
+        c_sel["proxies"] = move_first(c_sel["proxies"], tags["anytls"])
     elif ch == "5":
         iv = int(input(f"测速间隔秒数 (当前 {c_auto.get('interval')}, 建议 120-300): ").strip())
         tol = int(input(f"切换容差毫秒 (当前 {c_auto.get('tolerance')}, 建议 100-150): ").strip())
@@ -745,13 +743,13 @@ def menu_ports():
         print(f"OK: {tag} 端口已改为 {new_pt}（备份: {bak}）\n记得同步更新 VPS 安全组防火墙与客户端订阅。")
     elif ch == "6":
         hp = hy["listen_port"]
-        raw = input("输入新范围，如 20000:40000（多个用逗号分隔，留空清空跳跃）: ").strip()
+        raw = input("输入新范围，如 20000:21000（多个用逗号分隔，留空清空跳跃）: ").strip()
         ranges = []
         if raw:
             for seg in raw.split(","):
                 seg = seg.strip().replace("-", ":")
                 if not re.match(r"^\d{4,5}:\d{4,5}$", seg):
-                    raise RuntimeError(f"格式错误: {seg}，示例 20000:40000")
+                    raise RuntimeError(f"格式错误: {seg}，示例 20000:21000")
                 a, b = map(int, seg.split(":"))
                 if not (1000 <= a < b <= 65535):
                     raise RuntimeError(f"范围无效: {seg}")
@@ -856,7 +854,7 @@ def menu_update_core():
         raise RuntimeError(f"不支持的架构: {platform.machine()}")
     cur = run([str(SB_BIN), "version"]).stdout.splitlines()[0]
     print("当前内核:", cur)
-    ver_in = input("输入目标版本号（如 1.14.10，直接回车获取最新正式版）: ").strip().lstrip("v")
+    ver_in = input("输入目标版本号（如 1.14.11，直接回车获取最新正式版）: ").strip().lstrip("v")
     api_url = (
         f"https://api.github.com/repos/SagerNet/sing-box/releases/tags/v{ver_in}"
         if ver_in else

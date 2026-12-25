@@ -335,12 +335,7 @@
           "149.154.160.0/20",
           "91.105.192.0/23",
           "185.76.151.0/24",
-          "95.161.64.0/20",
-          "2001:b28:f23d::/48",
-          "2001:b28:f23f::/48",
-          "2001:67c:4e8::/48",
-          "2001:b28:f23c::/48",
-          "2a0a:f280::/32"
+          "95.161.64.0/20"
         ],
         "action": "route",
         "outbound": "节点选择"
@@ -393,9 +388,9 @@
       "tag": "自动选择",
       "type": "urltest",
       "outbounds": [
-        "🇯🇵 Hysteria2",
         "🇯🇵 VLESS",
-        "🇯🇵 AnyTLS"
+        "🇯🇵 AnyTLS",
+        "🇯🇵 Hysteria2"
       ],
       "url": "https://www.gstatic.com/generate_204",
       "interval": "2m",
@@ -423,9 +418,11 @@
         "password": "__HY2_OBFS_PASSWORD__"
       },
       "server_ports": [
-        "20000:40000"
+        "__HY2_HOP_RANGE__"
       ],
-      "hop_interval": "30s"
+      "hop_interval": "30s",
+      "hop_interval_max": "90s",
+      "bbr_profile": "aggressive"
     },
     {
       "type": "vless",

@@ -4,6 +4,14 @@ import os
 import socketserver
 import sys
 
+MIME_TYPES = {
+    ".json": "application/json; charset=utf-8",
+    ".yaml": "text/yaml; charset=utf-8",
+    ".yml": "text/yaml; charset=utf-8",
+    ".txt": "text/plain; charset=utf-8",
+    ".srs": "application/octet-stream",
+}
+
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def _handle(self, send_body):
@@ -46,8 +54,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except OSError:
             self.send_error(404, "Not Found")
             return
+        ext = os.path.splitext(target)[1].lower()
+        ctype = MIME_TYPES.get(ext, "application/octet-stream")
         self.send_response(200)
-        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
