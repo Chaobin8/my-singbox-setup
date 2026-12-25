@@ -54,19 +54,19 @@ curl -fsSL https://raw.githubusercontent.com/Chaobin8/my-singbox-setup/main/inst
 curl -fsSL https://raw.githubusercontent.com/Chaobin8/my-singbox-setup/main/install.sh | SUB_PORT=10681 bash
 curl -fsSL https://raw.githubusercontent.com/Chaobin8/my-singbox-setup/main/install.sh | FORCE=1 bash
 curl -fsSL https://raw.githubusercontent.com/Chaobin8/my-singbox-setup/main/install.sh | SB_VERSION=1.14.11 bash
-curl -fsSL https://raw.githubusercontent.com/Chaobin8/my-singbox-setup/main/install.sh | REALITY_SNI=updates.cdn-apple.com bash
+curl -fsSL https://raw.githubusercontent.com/Chaobin8/my-singbox-setup/main/install.sh | REALITY_SNI=<你的伪装域名> bash
 ```
 
 ## 伪装域名什么时候测
 
 只测两次机会，不是每次生成都测。
 
-- 新装时测。对 8 个冷门域名各连 10 次，必须是 TLS 1.3。先选丢包最少的，丢包一样再选延迟最低的。全失败才用 `updates.cdn-apple.com`。
+- 新装时测。对 8 个冷门域名各连 10 次，必须是 TLS 1.3。先选丢包最少的，丢包相同再优先 HTTP/2，最后按延迟最低排序；全失败才用 `<你的备用伪装域名>`。
 - 装好后要重测：`sb`，选 `6`，输入 `auto`。
 
 8 个候选：
 
-- `updates.cdn-apple.com`
+- `<你的备用伪装域名>`（示例：`updates.cdn-apple.com`）
 - `swdist.apple.com`
 - `mesu.apple.com`
 - `appldnld.apple.com`
