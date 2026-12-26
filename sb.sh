@@ -8,7 +8,9 @@
 set -Eeuo pipefail
 umask 077
 
-readonly SB_VERSION="1.0.0"
+readonly SB_VERSION="1.1.0"
+readonly SB_SCRIPT_UPDATE_URL_DEFAULT="https://raw.githubusercontent.com/Chaobin8/my-singbox-setup/main/sb.sh"
+readonly SB_SCRIPT_UPDATE_FALLBACK_DEFAULT="https://testingcf.jsdelivr.net/gh/Chaobin8/my-singbox-setup@main/sb.sh"
 readonly SING_BOX_VERSION="1.14.11"
 readonly SING_BOX_AMD64_SHA256="4ee312005becc6cdb9315508f42238d2908eac62cde895d2000aa278ec7feeec"
 readonly SING_BOX_ARM64_SHA256="ec4d676f4f92b6f75065eb9b8e5ea9a3f4181d0624ba1517b5bebd4409bf4182"
@@ -2638,6 +2640,32 @@ cmd_uninstall() {
     fi
 }
 
+cmd_sync() {
+    [[ $# -eq 0 ]] || die "用法：sb sync"
+    require_runtime
+    require_state
+    local tmp primary fallback
+    tmp="$(make_tmp)/sb.sh"
+    primary="${SB_SCRIPT_UPDATE_URL:-$SB_SCRIPT_UPDATE_URL_DEFAULT}"
+    fallback="${SB_SCRIPT_UPDATE_FALLBACK_URL:-$SB_SCRIPT_UPDATE_FALLBACK_DEFAULT}"
+    if ! curl -fsSL --connect-timeout 10 --max-time 60 --retry 2 --retry-delay 1 \
+        -o "$tmp" "$primary" 2>/dev/null; then
+        curl -fsSL --connect-timeout 10 --max-time 60 --retry 2 --retry-delay 1 \
+            -o "$tmp" "$fallback" 2>/dev/null ||
+            die "无法下载最新 sb.sh；当前脚本和订阅未变更。"
+    fi
+    if [[ ! -s "$tmp" ]] || ! bash -n "$tmp"; then
+        die "下载到的 sb.sh 无效；当前脚本和订阅未变更。"
+    fi
+    if ! grep -q 'SB - self-contained sing-box deployment manager for Ubuntu 24.04 LTS' "$tmp"; then
+        die "下载到的文件不是 SB 脚本；当前脚本和订阅未变更。"
+    fi
+    say "已下载最新 sb.sh，开始同步原文件并重新生成订阅..."
+    bash "$tmp" install ||
+        die "更新失败；请运行 sb doctor 检查，必要时重新执行 sudo bash sb.sh install。"
+    ok "原文件已同步，订阅已重新生成。"
+}
+
 cmd_version() {
     say "sb ${SB_VERSION}"
     say "目标 sing-box ${SING_BOX_VERSION}"
@@ -2648,7 +2676,7 @@ cmd_help() {
 SB - Ubuntu 24.04 单机 sing-box 一键部署工具
 
 用法：
-  sb                               打开 8 项管理菜单
+  sb                               打开 10 项管理菜单
   sudo bash sb.sh install          首次安装；也可安全重跑以恢复未完成安装
   sb apply                         校验、快照、发布并验证当前 state
   sb rollback [快照]               恢复指定快照；省略名称时使用最新快照
@@ -2658,7 +2686,8 @@ SB - Ubuntu 24.04 单机 sing-box 一键部署工具
   sb target test [host]            测试一个或全部 Reality 目标站
   sb creds                         明确显示 UUID、密码、token、私钥
   sb logs <sing-box|caddy> [行数]  查看 systemd 日志
-  sb rules refresh                 立即重新下载并刷新 VPS 托管的规则集
+  sb rules refresh                 更新分流模式（刷新规则集）
+  sb sync                          同步 GitHub 最新 sb.sh 并更新订阅
   sb doctor                        检查二进制、配置、权限、服务、端口、规则集和 HTTP
   sb uninstall [--yes]             一键卸载 SB 生成的服务、配置和订阅
   sb client show                   显示不含秘密的客户端参数
@@ -2757,7 +2786,9 @@ show_menu() {
         say "  5) 目标站测试"
         say "  6) 凭据与安全"
         say "  7) 日志与诊断"
-        say "  8) 帮助"
+        say "  8) 更新分流模式（刷新规则集）"
+        say "  9) 更新订阅链接（同步脚本并重新生成）"
+        say " 10) 帮助"
         say "  0) 退出"
         read -r -p "选择: " choice || return 0
         case "$choice" in
@@ -2783,7 +2814,9 @@ show_menu() {
                     3) cmd_doctor || true ;;
                 esac
                 ;;
-            8) cmd_help ;;
+            8) cmd_rules refresh || true ;;
+            9) cmd_sync || true ;;
+            10) cmd_help ;;
             0) return 0 ;;
             *) warn "无效选择。" ;;
         esac
@@ -2813,6 +2846,7 @@ main() {
             ;;
         creds) cmd_creds "$@" ;;
         rules) cmd_rules "$@" ;;
+        sync|update) cmd_sync "$@" ;;
         logs) cmd_logs "$@" ;;
         doctor) cmd_doctor "$@" ;;
         uninstall) cmd_uninstall "$@" ;;
