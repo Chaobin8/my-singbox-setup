@@ -1,0 +1,2417 @@
+#!/usr/bin/env bash
+#
+# SB - self-contained sing-box deployment manager for Ubuntu 24.04 LTS.
+#
+# This program contains credentials by reading /etc/sb/state.json. It never
+# enables shell tracing and never places credential values in process titles.
+
+set -Eeuo pipefail
+umask 077
+
+readonly SB_VERSION="1.0.0"
+readonly SING_BOX_VERSION="1.14.11"
+readonly SING_BOX_AMD64_SHA256="4ee312005becc6cdb9315508f42238d2908eac62cde895d2000aa278ec7feeec"
+readonly SING_BOX_ARM64_SHA256="ec4d676f4f92b6f75065eb9b8e5ea9a3f4181d0624ba1517b5bebd4409bf4182"
+readonly SELF_PATH="/usr/local/bin/sb"
+readonly SING_BOX_BIN="/usr/local/bin/sing-box"
+readonly STATE_DIR="/etc/sb"
+readonly STATE_FILE="/etc/sb/state.json"
+readonly APPLIED_STATE="/var/lib/sb/applied-state.json"
+readonly SERVER_CONFIG_DIR="/etc/sing-box"
+readonly SERVER_CONFIG="/etc/sing-box/config.json"
+readonly HY2_CERT="/etc/sing-box/hy2.crt"
+readonly HY2_KEY="/etc/sing-box/hy2.key"
+readonly SB_LIB_DIR="/var/lib/sb"
+readonly SUB_ROOT="/var/lib/sb/sub"
+readonly CADDYFILE="/etc/caddy/Caddyfile"
+readonly SNAPSHOT_ROOT="/var/backups/sb"
+readonly ORIGINAL_BACKUP="/var/backups/sb/original-config"
+readonly SING_BOX_SERVICE="/etc/systemd/system/sing-box.service"
+readonly TARGET_CANDIDATES=(www.microsoft.com www.apple.com www.amazon.com www.cloudflare.com dl.google.com www.bing.com)
+
+SB_TMP_DIRS=()
+
+cleanup() {
+    local dir
+    for dir in "${SB_TMP_DIRS[@]:-}"; do
+        case "$dir" in
+            /tmp/sb.*|/var/backups/sb/.txn.*)
+                [[ -d "$dir" && ! -L "$dir" ]] && rm -rf -- "$dir"
+                ;;
+        esac
+    done
+}
+trap cleanup EXIT
+
+say() { printf '%s\n' "$*"; }
+ok() { printf '[ OK ] %s\n' "$*"; }
+warn() { printf '[WARN] %s\n' "$*" >&2; }
+die() { printf '[ERROR] %s\n' "$*" >&2; exit 1; }
+
+make_tmp() {
+    local dir
+    dir="$(mktemp -d /tmp/sb.XXXXXXXX)"
+    chmod 700 "$dir"
+    SB_TMP_DIRS+=("$dir")
+    printf '%s\n' "$dir"
+}
+
+canonical_path() {
+    realpath -e -- "$1"
+}
+
+require_root() {
+    [[ "${EUID:-$(id -u)}" -eq 0 ]] || die "此操作必须以 root 运行；请使用 sudo。"
+}
+
+require_systemd() {
+    [[ -d /run/systemd/system ]] || die "未检测到运行中的 systemd；本工具不支持容器或非 systemd 系统。"
+}
+
+require_ubuntu_2404() {
+    [[ -r /etc/os-release ]] || die "无法读取 /etc/os-release。"
+    # shellcheck disable=SC1091
+    . /etc/os-release
+    [[ "${ID:-}" == "ubuntu" && "${VERSION_ID:-}" == "24.04" ]] ||
+        die "仅支持 Ubuntu 24.04 LTS（当前为 ${PRETTY_NAME:-未知系统}）。"
+}
+
+host_arch() {
+    case "$(uname -m)" in
+        x86_64|amd64) printf 'amd64\n' ;;
+        aarch64|arm64) printf 'arm64\n' ;;
+        *) die "仅支持 amd64 和 arm64。" ;;
+    esac
+}
+
+require_runtime() {
+    require_root
+    require_systemd
+    require_ubuntu_2404
+}
+
+require_state() {
+    [[ -f "$STATE_FILE" && ! -L "$STATE_FILE" ]] || die "尚未安装或状态文件缺失；请运行 sudo bash sb.sh install。"
+    validate_state_file "$STATE_FILE"
+    require_private_file "$STATE_FILE" 600
+}
+
+require_applied() {
+    [[ -f "$APPLIED_STATE" && ! -L "$APPLIED_STATE" ]] ||
+        die "尚无成功发布的版本；请重新运行 sudo bash sb.sh install 恢复。"
+    validate_state_file "$APPLIED_STATE"
+    require_private_file "$APPLIED_STATE" 600
+}
+
+require_private_file() {
+    local file mode owner group
+    file="$1"
+    mode="$2"
+    owner="$(stat -c '%u' -- "$file")"
+    group="$(stat -c '%g' -- "$file")"
+    [[ "$owner" == "0" && "$group" == "0" ]] || die "敏感文件所有者不是 root:root：$file"
+    [[ "$(stat -c '%a' -- "$file")" == "$mode" ]] || die "敏感文件权限不是 $mode：$file"
+}
+
+validate_hostname() {
+    local value="$1"
+    [[ ${#value} -ge 1 && ${#value} -le 253 ]] || return 1
+    [[ "$value" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || return 1
+    [[ "$value" != *..* ]] || return 1
+    local label
+    local IFS=.
+    read -r -a labels <<< "$value"
+    for label in "${labels[@]}"; do
+        [[ ${#label} -ge 1 && ${#label} -le 63 ]] || return 1
+        [[ "$label" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$ ]] || return 1
+    done
+    return 0
+}
+
+validate_global_ipv4() {
+    local value="$1"
+    python3 - "$value" <<'PY'
+import ipaddress
+import sys
+
+try:
+    address = ipaddress.IPv4Address(sys.argv[1])
+except ValueError:
+    raise SystemExit(1)
+if not address.is_global:
+    raise SystemExit(1)
+PY
+}
+
+validate_port() {
+    local value="$1"
+    [[ "$value" =~ ^[0-9]{1,5}$ ]] || return 1
+    (( 10#$value >= 1 && 10#$value <= 65535 ))
+}
+
+validate_simple_token() {
+    local value="$1"
+    [[ ${#value} -ge 16 && ${#value} -le 128 && "$value" =~ ^[A-Za-z0-9_-]+$ ]]
+}
+
+validate_fingerprint() {
+    case "${1,,}" in
+        chrome|firefox|edge|safari|360|qq|ios|android|random|randomized|randomizednoalpn)
+            return 0
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+validate_state_file() {
+    local file="$1"
+    [[ -f "$file" && ! -L "$file" ]] || die "状态文件不存在或不是普通文件。"
+    if ! python3 - "$file" <<'PY'
+import datetime
+import ipaddress
+import json
+import re
+import sys
+import uuid
+
+path = sys.argv[1]
+try:
+    with open(path, "r", encoding="utf-8") as handle:
+        state = json.load(handle)
+except Exception:
+    raise SystemExit("state.json 不是有效的 JSON")
+
+def fail(message):
+    raise SystemExit("state.json 校验失败：" + message)
+
+def integer(value, label, low=1, high=65535):
+    if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+        fail(label)
+    return value
+
+def port(value, label):
+    return integer(value, label)
+
+def hostname(value, label):
+    if not isinstance(value, str) or len(value) > 253:
+        fail(label)
+    labels = value.split(".")
+    if any(not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", part) for part in labels):
+        fail(label)
+
+if not isinstance(state, dict) or state.get("schema") != 1:
+    fail("schema 必须为 1")
+try:
+    datetime.datetime.fromisoformat(state["created_at"].replace("Z", "+00:00"))
+except Exception:
+    fail("created_at 不是 ISO8601")
+try:
+    public_ip = ipaddress.IPv4Address(state.get("public_ip", ""))
+except Exception:
+    fail("public_ip 不是 IPv4")
+if not public_ip.is_global:
+    fail("public_ip 必须是公网 IPv4")
+if state.get("default_mode") not in ("Rule", "Global", "Direct"):
+    fail("default_mode 必须为 Rule、Global 或 Direct")
+
+reality = state.get("reality")
+hy2 = state.get("hysteria2")
+sub = state.get("subscription")
+if not isinstance(reality, dict) or not isinstance(hy2, dict) or not isinstance(sub, dict):
+    fail("缺少 reality、hysteria2 或 subscription")
+
+reality_port = port(reality.get("listen_port"), "reality.listen_port")
+hy2_port = port(hy2.get("listen_port"), "hysteria2.listen_port")
+sub_port = port(sub.get("port"), "subscription.port")
+if len({reality_port, hy2_port, sub_port}) != 3:
+    fail("三个监听端口必须互不相同")
+hostname(reality.get("target"), "reality.target")
+fingerprint = reality.get("fingerprint")
+if fingerprint not in ("chrome", "firefox", "edge", "safari", "360", "qq", "ios", "android", "random", "randomized", "randomizednoalpn"):
+    fail("reality.fingerprint")
+try:
+    uuid.UUID(reality.get("uuid", ""))
+except Exception:
+    fail("reality.uuid")
+if not isinstance(reality.get("short_id"), str) or not re.fullmatch(r"[0-9a-fA-F]{2,16}", reality["short_id"]) or len(reality["short_id"]) % 2:
+    fail("reality.short_id")
+for field in ("private_key", "public_key"):
+    if not isinstance(reality.get(field), str) or not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", reality[field]):
+        fail("reality." + field)
+
+hostname(hy2.get("sni"), "hysteria2.sni")
+password = hy2.get("password")
+if not isinstance(password, str) or not 16 <= len(password) <= 256 or any(ch in password for ch in "\r\n\0"):
+    fail("hysteria2.password")
+if hy2.get("cert_path") != "/etc/sing-box/hy2.crt" or hy2.get("key_path") != "/etc/sing-box/hy2.key":
+    fail("Hysteria2 证书路径不符合固定约定")
+if not isinstance(hy2.get("cert_public_key_sha256"), str) or not re.fullmatch(r"[A-Za-z0-9+/]{43}=", hy2["cert_public_key_sha256"]):
+    fail("hysteria2.cert_public_key_sha256")
+if not isinstance(hy2.get("cert_sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", hy2["cert_sha256"]):
+    fail("hysteria2.cert_sha256")
+if not isinstance(hy2.get("cert_pending"), bool):
+    fail("hysteria2.cert_pending")
+if not isinstance(sub.get("token"), str) or not re.fullmatch(r"[A-Za-z0-9_-]{16,128}", sub["token"]):
+    fail("subscription.token")
+PY
+    then
+        die "状态文件校验失败；未输出任何凭据。请从备份恢复或修正文件权限后重试。"
+    fi
+}
+
+select_public_ip() {
+    local candidate token metadata
+    if [[ -n "${SB_PUBLIC_IP:-}" ]]; then
+        candidate="$SB_PUBLIC_IP"
+        validate_global_ipv4 "$candidate" || die "SB_PUBLIC_IP 必须是公网 IPv4 地址。"
+        printf '%s\n' "$candidate"
+        return 0
+    fi
+
+    token="$(curl -4 -fsS --connect-timeout 2 --max-time 3 -X PUT \
+        -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' \
+        --noproxy '*' http://169.254.169.254/latest/api/token 2>/dev/null || true)"
+    if [[ -n "$token" ]]; then
+        metadata="$(curl -4 -fsS --connect-timeout 2 --max-time 3 \
+            -H "X-aws-ec2-metadata-token: $token" \
+            --noproxy '*' http://169.254.169.254/latest/meta-data/public-ipv4 2>/dev/null || true)"
+        unset token
+        if validate_global_ipv4 "$metadata"; then
+            printf '%s\n' "$metadata"
+            return 0
+        fi
+    fi
+
+    local endpoint
+    for endpoint in https://api.ipify.org https://checkip.amazonaws.com https://icanhazip.com; do
+        candidate="$(curl -4 -fsS --connect-timeout 4 --max-time 8 "$endpoint" 2>/dev/null || true)"
+        candidate="${candidate//$'\r'/}"
+        candidate="${candidate//$'\n'/}"
+        if validate_global_ipv4 "$candidate"; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    die "无法取得公网 IPv4；已中止，未生成使用错误地址的订阅。可设置 SB_PUBLIC_IP 后重试。"
+}
+
+tls_probe_output_supported() {
+    local output="$1"
+    grep -Eq '^(New, TLSv1\.3, Cipher is |Protocol version: TLSv1\.3$|Protocol *: TLSv1\.3$)' <<< "$output" &&
+        grep -Eq '^ALPN protocol: h2$' <<< "$output" &&
+        grep -Eq 'Verify return code: 0 \(ok\)' <<< "$output"
+}
+
+target_supports_reality() {
+    local host="$1" output
+    validate_hostname "$host" || return 1
+    output="$({ timeout 9 openssl s_client -4 -connect "${host}:443" -servername "$host" \
+        -tls1_3 -alpn h2 -verify_hostname "$host" -verify_return_error \
+        </dev/null 2>&1 || true; } | tr -d '\r\000')"
+    tls_probe_output_supported "$output"
+}
+
+choose_reality_target() {
+    local requested="${SB_TARGET:-}" host
+    if [[ -n "$requested" ]]; then
+        validate_hostname "$requested" || die "SB_TARGET 不是合法主机名。"
+        if [[ "${SB_FORCE:-0}" != "1" ]] && ! target_supports_reality "$requested"; then
+            die "指定的 SB_TARGET 不支持 TLS 1.3 + ALPN h2；未修改状态。"
+        fi
+        printf '%s\n' "$requested"
+        return 0
+    fi
+    for host in "${TARGET_CANDIDATES[@]}"; do
+        if target_supports_reality "$host"; then
+            printf '%s\n' "$host"
+            return 0
+        fi
+    done
+    die "所有候选目标站均不支持 TLS 1.3 + ALPN h2；未初始化状态。"
+}
+
+generate_hy2_certificate() {
+    local sni="$1" key_out="$2" cert_out="$3" metadata_out="$4"
+    if ! python3 - "$SING_BOX_BIN" "$sni" "$key_out" "$cert_out" "$metadata_out" <<'PY'; then
+import base64
+import hashlib
+import re
+import subprocess
+import sys
+
+sing_box, sni, key_path, cert_path, metadata_path = sys.argv[1:]
+try:
+    generated = subprocess.run(
+        [sing_box, "generate", "tls-keypair", sni, "--months", "120"],
+        check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    ).stdout
+    key_match = re.search(r"-----BEGIN PRIVATE KEY-----.*?-----END PRIVATE KEY-----\s*", generated, re.S)
+    cert_match = re.search(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----\s*", generated, re.S)
+    if not key_match or not cert_match:
+        raise ValueError("unexpected keypair output")
+    key = key_match.group(0)
+    cert = cert_match.group(0)
+    text = subprocess.run(
+        ["openssl", "pkey", "-text", "-noout"],
+        input=key, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    ).stdout
+    if "ED25519" in text.upper() or not ("prime256v1" in text or "modulus:" in text.lower()):
+        raise ValueError("unsupported key type")
+    public_der = subprocess.run(
+        ["openssl", "x509", "-pubkey", "-noout"],
+        input=cert, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    ).stdout
+    public_der = subprocess.run(
+        ["openssl", "pkey", "-pubin", "-outform", "DER"],
+        input=public_der.encode(), check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    ).stdout
+    certificate_der = subprocess.run(
+        ["openssl", "x509", "-outform", "DER"],
+        input=cert.encode(), check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    ).stdout
+    public_pin = base64.b64encode(hashlib.sha256(public_der).digest()).decode("ascii")
+    certificate_sha256 = hashlib.sha256(certificate_der).hexdigest()
+    with open(key_path, "w", encoding="ascii", newline="\n") as handle:
+        handle.write(key)
+    with open(cert_path, "w", encoding="ascii", newline="\n") as handle:
+        handle.write(cert)
+    import json
+    with open(metadata_path, "w", encoding="utf-8") as handle:
+        json.dump({
+            "cert_public_key_sha256": public_pin,
+            "cert_sha256": certificate_sha256,
+        }, handle, separators=(",", ":"))
+except Exception as exc:
+    print("[ERROR] 生成 Hysteria2 证书或计算固定值失败；未输出密钥内容。", file=sys.stderr)
+    raise SystemExit(1) from exc
+PY
+        die "生成 Hysteria2 证书失败；未输出密钥内容。"
+    fi
+    chmod 600 "$key_out" "$cert_out" "$metadata_out"
+}
+
+create_initial_state() {
+    local state_out="$1" public_ip="$2" target="$3" sni="$4"
+    if ! python3 - "$SING_BOX_BIN" "$state_out" "$public_ip" "$target" "$sni" <<'PY'; then
+import base64
+import datetime
+import hashlib
+import json
+import os
+import re
+import secrets
+import subprocess
+import sys
+import uuid
+
+sing_box, state_path, public_ip, target, sni = sys.argv[1:]
+try:
+    generated_uuid = subprocess.run(
+        [sing_box, "generate", "uuid"], check=True,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    ).stdout.strip()
+    uuid.UUID(generated_uuid)
+    reality_output = subprocess.run(
+        [sing_box, "generate", "reality-keypair"], check=True,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    ).stdout
+    key_fields = dict(re.findall(r"^(PrivateKey|PublicKey):[ \t]*(.*)$", reality_output, re.M))
+    if set(key_fields) != {"PrivateKey", "PublicKey"}:
+        raise ValueError("unexpected reality keypair output")
+    generated = subprocess.run(
+        [sing_box, "generate", "tls-keypair", sni, "--months", "120"], check=True,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    ).stdout
+    key = re.search(r"-----BEGIN PRIVATE KEY-----.*?-----END PRIVATE KEY-----\s*", generated, re.S)
+    cert = re.search(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----\s*", generated, re.S)
+    if not key or not cert:
+        raise ValueError("unexpected certificate output")
+    key_text = key.group(0)
+    cert_text = cert.group(0)
+    algorithm = subprocess.run(
+        ["openssl", "pkey", "-text", "-noout"], input=key_text, check=True,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    ).stdout
+    if "ED25519" in algorithm.upper() or not ("prime256v1" in algorithm or "modulus:" in algorithm.lower()):
+        raise ValueError("unsupported certificate key type")
+    public_key = subprocess.run(
+        ["openssl", "x509", "-pubkey", "-noout"], input=cert_text, check=True,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    ).stdout
+    public_der = subprocess.run(
+        ["openssl", "pkey", "-pubin", "-outform", "DER"], input=public_key.encode(), check=True,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    ).stdout
+    cert_der = subprocess.run(
+        ["openssl", "x509", "-outform", "DER"], input=cert_text.encode(), check=True,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    ).stdout
+    state = {
+        "schema": 1,
+        "created_at": datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+        "public_ip": public_ip,
+        "default_mode": "Rule",
+        "reality": {
+            "listen_port": 443,
+            "target": target,
+            "uuid": generated_uuid,
+            "short_id": secrets.token_hex(8),
+            "private_key": key_fields["PrivateKey"].strip(),
+            "public_key": key_fields["PublicKey"].strip(),
+            "fingerprint": "chrome",
+        },
+        "hysteria2": {
+            "listen_port": 8443,
+            "password": secrets.token_urlsafe(32),
+            "sni": sni,
+            "cert_path": "/etc/sing-box/hy2.crt",
+            "key_path": "/etc/sing-box/hy2.key",
+            "cert_public_key_sha256": base64.b64encode(hashlib.sha256(public_der).digest()).decode("ascii"),
+            "cert_sha256": hashlib.sha256(cert_der).hexdigest(),
+            "cert_pending": False,
+        },
+        "subscription": {
+            "port": 18080,
+            "token": secrets.token_hex(24),
+        },
+    }
+    os.makedirs("/etc/sing-box", mode=0o700, exist_ok=True)
+    for path, content in (("/etc/sing-box/hy2.key", key_text), ("/etc/sing-box/hy2.crt", cert_text)):
+        with open(path, "w", encoding="ascii", newline="\n") as handle:
+            handle.write(content)
+        os.chmod(path, 0o600)
+    with open(state_path, "w", encoding="utf-8", newline="\n") as handle:
+        json.dump(state, handle, ensure_ascii=False, indent=2)
+        handle.write("\n")
+    os.chmod(state_path, 0o600)
+except Exception as exc:
+    print("[ERROR] 初始化密钥或状态失败；未输出任何凭据内容。", file=sys.stderr)
+    raise SystemExit(1) from exc
+PY
+        die "初始化状态失败；未输出任何凭据内容。"
+    fi
+}
+
+render_state() {
+    local state_file="$1" out_dir="$2"
+    mkdir -p -- "$out_dir"
+    chmod 700 "$out_dir"
+    if ! python3 - "$state_file" "$out_dir" <<'PY'; then
+import base64
+import json
+import os
+import sys
+from urllib.parse import quote, urlencode
+
+import yaml
+
+state_path, out_dir = sys.argv[1:]
+with open(state_path, "r", encoding="utf-8") as handle:
+    state = json.load(handle)
+
+public_ip = state["public_ip"]
+mode = state["default_mode"]
+reality = state["reality"]
+hy2 = state["hysteria2"]
+sub = state["subscription"]
+
+
+def write_text(name, text):
+    path = os.path.join(out_dir, name)
+    with open(path, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write(text)
+    os.chmod(path, 0o600)
+
+
+def write_json(name, value):
+    write_text(name, json.dumps(value, ensure_ascii=False, indent=2) + "\n")
+
+
+server = {
+    "log": {"level": "warn", "timestamp": True},
+    "dns": {
+        "servers": [{"type": "local", "tag": "local"}],
+        "strategy": "ipv4_only",
+    },
+    "inbounds": [
+        {
+            "type": "vless",
+            "tag": "vless-in",
+            "listen": "0.0.0.0",
+            "listen_port": reality["listen_port"],
+            "users": [
+                {
+                    "name": "main",
+                    "uuid": reality["uuid"],
+                    "flow": "xtls-rprx-vision",
+                }
+            ],
+            "tls": {
+                "enabled": True,
+                "server_name": reality["target"],
+                "reality": {
+                    "enabled": True,
+                    "handshake": {"server": reality["target"], "server_port": 443},
+                    "private_key": reality["private_key"],
+                    "short_id": [reality["short_id"]],
+                },
+            },
+        },
+        {
+            "type": "hysteria2",
+            "tag": "hy2-in",
+            "listen": "0.0.0.0",
+            "listen_port": hy2["listen_port"],
+            "users": [{"name": "main", "password": hy2["password"]}],
+            "tls": {
+                "enabled": True,
+                "server_name": hy2["sni"],
+                "alpn": ["h3"],
+                "certificate_path": hy2["cert_path"],
+                "key_path": hy2["key_path"],
+            },
+        },
+    ],
+    "outbounds": [{"type": "direct", "tag": "direct"}],
+    "route": {"rules": [], "final": "direct", "default_domain_resolver": "local"},
+}
+write_json("config.json", server)
+
+client = {
+    "log": {"level": "info", "timestamp": True},
+    "dns": {
+        "servers": [
+            {"type": "local", "tag": "local"},
+            {
+                "type": "https",
+                "tag": "remote",
+                "server": "1.1.1.1",
+                "detour": "proxy",
+            },
+        ],
+        "rules": [
+            {"domain_suffix": ["lan", "local", "home.arpa"], "server": "local"},
+            {"clash_mode": "Direct", "server": "local"},
+            {"clash_mode": "Global", "server": "remote"},
+            {"rule_set": "geosite-cn", "server": "local"},
+        ],
+        "final": "remote",
+        "strategy": "ipv4_only",
+    },
+    "inbounds": [
+        {
+            "type": "tun",
+            "tag": "tun-in",
+            "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
+            "mtu": 1400,
+            "auto_route": True,
+        }
+    ],
+    "outbounds": [
+        {
+            "type": "vless",
+            "tag": "reality",
+            "server": public_ip,
+            "server_port": reality["listen_port"],
+            "uuid": reality["uuid"],
+            "flow": "xtls-rprx-vision",
+            "packet_encoding": "xudp",
+            "tls": {
+                "enabled": True,
+                "server_name": reality["target"],
+                "utls": {"enabled": True, "fingerprint": reality["fingerprint"]},
+                "reality": {
+                    "enabled": True,
+                    "public_key": reality["public_key"],
+                    "short_id": reality["short_id"],
+                },
+            },
+        },
+        {
+            "type": "hysteria2",
+            "tag": "hysteria2",
+            "server": public_ip,
+            "server_port": hy2["listen_port"],
+            "password": hy2["password"],
+            "tls": {
+                "enabled": True,
+                "server_name": hy2["sni"],
+                "alpn": ["h3"],
+                "certificate_public_key_sha256": hy2["cert_public_key_sha256"],
+            },
+        },
+        {
+            "type": "selector",
+            "tag": "proxy",
+            "outbounds": ["reality", "hysteria2"],
+            "default": "reality",
+        },
+        {"type": "direct", "tag": "direct"},
+    ],
+    "route": {
+        "rules": [
+            {"action": "sniff"},
+            {"protocol": "dns", "action": "hijack-dns"},
+            {"ip_version": 6, "action": "reject"},
+            {"ip_is_private": True, "outbound": "direct"},
+            {"clash_mode": "Direct", "outbound": "direct"},
+            {"clash_mode": "Global", "outbound": "proxy"},
+            {"rule_set": "geosite-cn", "outbound": "direct"},
+            {"rule_set": "geosite-cn", "action": "resolve", "strategy": "ipv4_only"},
+            {"rule_set": "geoip-cn", "outbound": "direct"},
+        ],
+        "final": "proxy",
+        "auto_detect_interface": True,
+        "default_domain_resolver": "local",
+        "default_http_client": "http-proxy",
+        "rule_set": [
+            {
+                "tag": "geosite-cn",
+                "type": "remote",
+                "format": "binary",
+                "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs",
+                "http_client": "http-proxy",
+                "update_interval": "24h",
+            },
+            {
+                "tag": "geoip-cn",
+                "type": "remote",
+                "format": "binary",
+                "url": "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs",
+                "http_client": "http-proxy",
+                "update_interval": "24h",
+            },
+        ],
+    },
+    "http_clients": [{"tag": "http-proxy", "detour": "proxy"}],
+    "experimental": {
+        "cache_file": {"enabled": True},
+        "clash_api": {"default_mode": mode},
+    },
+}
+write_json("sing-box.json", client)
+
+mihomo = {
+    "mode": "rule",
+    "log-level": "info",
+    "allow-lan": False,
+    "ipv6": False,
+    "proxies": [
+        {
+            "name": "SB-Reality",
+            "type": "vless",
+            "server": public_ip,
+            "port": reality["listen_port"],
+            "uuid": reality["uuid"],
+            "udp": True,
+            "flow": "xtls-rprx-vision",
+            "tls": True,
+            "servername": reality["target"],
+            "client-fingerprint": reality["fingerprint"],
+            "reality-opts": {
+                "public-key": reality["public_key"],
+                "short-id": reality["short_id"],
+            },
+        },
+        {
+            "name": "SB-Hysteria2",
+            "type": "hysteria2",
+            "server": public_ip,
+            "port": hy2["listen_port"],
+            "password": hy2["password"],
+            "sni": hy2["sni"],
+            "alpn": ["h3"],
+            "fingerprint": hy2["cert_sha256"],
+            "skip-cert-verify": False,
+        },
+    ],
+    "proxy-groups": [
+        {
+            "name": "Proxy",
+            "type": "select",
+            "proxies": ["SB-Reality", "SB-Hysteria2"],
+        }
+    ],
+    "rules": [
+        "DOMAIN-SUFFIX,local,DIRECT",
+        "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
+        "IP-CIDR,100.64.0.0/10,DIRECT,no-resolve",
+        "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
+        "IP-CIDR,169.254.0.0/16,DIRECT,no-resolve",
+        "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve",
+        "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
+        "IP-CIDR,224.0.0.0/4,DIRECT,no-resolve",
+        "IP-CIDR,255.255.255.255/32,DIRECT,no-resolve",
+        "GEOSITE,cn,DIRECT",
+        "GEOIP,CN,DIRECT",
+        "MATCH,Proxy",
+    ],
+}
+write_text(
+    "mihomo.yaml",
+    yaml.safe_dump(mihomo, allow_unicode=True, sort_keys=False, default_flow_style=False, width=4096),
+)
+
+query_items = [
+    ("encryption", "none"),
+    ("security", "reality"),
+    ("sni", reality["target"]),
+    ("fp", reality["fingerprint"]),
+    ("pbk", reality["public_key"]),
+    ("sid", reality["short_id"]),
+    ("type", "tcp"),
+    ("flow", "xtls-rprx-vision"),
+]
+query = "&".join(quote(key, safe="") + "=" + quote(value, safe="") for key, value in query_items)
+fragment = quote("SB-Reality", safe="")
+uri = f"vless://{reality['uuid']}@{public_ip}:{reality['listen_port']}?{query}#{fragment}\n"
+write_text("shadowrocket.txt", base64.b64encode(uri.encode("utf-8")).decode("ascii") + "\n")
+
+caddyfile = f"""{{
+\tadmin off
+\tlog default {{
+\t\toutput discard
+\t}}
+}}
+
+http://:{sub['port']} {{
+\tbind 0.0.0.0
+\troot * /var/lib/sb/sub
+\tfile_server {{
+\t\thide .*
+\t}}
+\theader {{
+\t\tCache-Control "no-store"
+\t\tX-Content-Type-Options "nosniff"
+\t\tReferrer-Policy "no-referrer"
+\t\tX-Robots-Tag "noindex, nofollow"
+\t\t-Server
+\t}}
+}}
+"""
+if sub["token"] in caddyfile:
+    raise RuntimeError("Caddyfile must not contain the subscription token")
+write_text("Caddyfile", caddyfile)
+PY
+        die "配置渲染失败；未输出任何凭据。"
+    fi
+}
+
+validate_render_dir() {
+    local out_dir="$1" state_file="$2" sb_bin tmp_caddy server_for_check
+    sb_bin="${SING_BOX_BIN}"
+    if [[ -n "${SB_SING_BOX_BIN:-}" ]]; then
+        sb_bin="$SB_SING_BOX_BIN"
+    fi
+    [[ -x "$sb_bin" ]] || die "找不到可执行的 sing-box，无法校验渲染结果。"
+    for tmp_caddy in config.json sing-box.json mihomo.yaml shadowrocket.txt Caddyfile; do
+        [[ -f "$out_dir/$tmp_caddy" && ! -L "$out_dir/$tmp_caddy" ]] ||
+            die "渲染结果缺少文件：$tmp_caddy"
+    done
+    if ! python3 - "$out_dir" "$state_file" <<'PY'; then
+import base64
+import json
+import os
+import sys
+from urllib.parse import parse_qs, urlsplit
+
+import yaml
+
+out_dir, state_path = sys.argv[1:]
+with open(state_path, "r", encoding="utf-8") as handle:
+    state = json.load(handle)
+server = json.load(open(os.path.join(out_dir, "config.json"), encoding="utf-8"))
+client = json.load(open(os.path.join(out_dir, "sing-box.json"), encoding="utf-8"))
+mihomo = yaml.safe_load(open(os.path.join(out_dir, "mihomo.yaml"), encoding="utf-8"))
+
+assert all(item.get("type") != "tun" for item in server.get("inbounds", []))
+assert "experimental" not in server and "clash_api" not in json.dumps(server)
+assert server["route"]["default_domain_resolver"] == "local"
+assert server["dns"]["strategy"] == "ipv4_only"
+
+inbound_types = [item["type"] for item in client["inbounds"]]
+assert inbound_types == ["tun"]
+tun = client["inbounds"][0]
+assert tun["mtu"] == 1400 and tun["auto_route"] is True
+assert "strict_route" not in tun
+assert [item["tag"] for item in client["outbounds"]] == ["reality", "hysteria2", "proxy", "direct"]
+assert client["outbounds"][2]["outbounds"] == ["reality", "hysteria2"]
+assert client["route"]["final"] == "proxy"
+assert "external_controller" not in client["experimental"]["clash_api"]
+assert client["experimental"]["clash_api"]["default_mode"] == state["default_mode"]
+assert not any(rule.get("action") == "reject" and "domain" in rule for rule in client["route"]["rules"])
+assert client["route"]["default_http_client"] == "http-proxy"
+assert client["http_clients"] == [{"tag": "http-proxy", "detour": "proxy"}]
+assert all(item.get("format") == "binary" and item.get("http_client") == "http-proxy" for item in client["route"]["rule_set"])
+assert len(client["route"]["rule_set"]) == 2
+
+assert mihomo["mode"] == "rule" and mihomo["ipv6"] is False and mihomo["allow-lan"] is False
+assert "dns" not in mihomo and "tun" not in mihomo
+assert len(mihomo["proxies"]) == 2
+assert mihomo["proxies"][1]["fingerprint"] == state["hysteria2"]["cert_sha256"]
+assert mihomo["proxy-groups"][0]["proxies"] == ["SB-Reality", "SB-Hysteria2"]
+assert mihomo["rules"][-1] == "MATCH,Proxy"
+
+encoded = open(os.path.join(out_dir, "shadowrocket.txt"), encoding="ascii").read().strip()
+decoded = base64.b64decode(encoded, validate=True).decode("utf-8")
+lines = [line for line in decoded.splitlines() if line]
+assert len(lines) == 1 and lines[0].startswith("vless://") and "hysteria2" not in decoded.lower()
+parsed = urlsplit(lines[0])
+params = parse_qs(parsed.query, strict_parsing=True)
+for key, expected in {
+    "encryption": "none",
+    "security": "reality",
+    "sni": state["reality"]["target"],
+    "fp": state["reality"]["fingerprint"],
+    "pbk": state["reality"]["public_key"],
+    "sid": state["reality"]["short_id"],
+    "type": "tcp",
+    "flow": "xtls-rprx-vision",
+}.items():
+    assert params.get(key) == [expected], key
+caddy = open(os.path.join(out_dir, "Caddyfile"), encoding="utf-8").read()
+assert state["subscription"]["token"] not in caddy
+assert "browse" not in caddy and "admin off" in caddy and "output discard" in caddy
+PY
+        die "渲染内容语义校验失败；未发布任何文件。"
+    fi
+
+    server_for_check="$out_dir/config.json"
+    if [[ -n "${SB_VALIDATE_CERT_DIR:-}" ]]; then
+        tmp_caddy="$(make_tmp)"
+        server_for_check="$tmp_caddy/config.json"
+        jq --arg cert "$SB_VALIDATE_CERT_DIR/hy2.crt" \
+            --arg key "$SB_VALIDATE_CERT_DIR/hy2.key" \
+            '(.inbounds[] | select(.type == "hysteria2") | .tls.certificate_path) = $cert |
+             (.inbounds[] | select(.type == "hysteria2") | .tls.key_path) = $key' \
+            "$out_dir/config.json" > "$server_for_check" ||
+            die "无法准备含待轮换证书的服务端校验配置。"
+        chmod 600 "$server_for_check"
+    fi
+    "$sb_bin" check -c "$server_for_check" >/dev/null 2>&1 ||
+        die "sing-box 服务端配置校验失败。"
+    "$sb_bin" check -c "$out_dir/sing-box.json" >/dev/null 2>&1 ||
+        die "sing-box 客户端配置校验失败。"
+
+    if command -v caddy >/dev/null 2>&1; then
+        tmp_caddy="$(make_tmp)"
+        cp -- "$out_dir/Caddyfile" "$tmp_caddy/Caddyfile"
+        chmod 600 "$tmp_caddy/Caddyfile"
+        caddy validate --config "$tmp_caddy/Caddyfile" --adapter caddyfile >/dev/null 2>&1 ||
+            die "Caddyfile 校验失败。"
+    elif [[ "${SB_VALIDATE_CADDY_REQUIRED:-0}" == "1" ]]; then
+        die "找不到 caddy，无法完成发布前校验。"
+    fi
+}
+
+certificate_metadata() {
+    local cert_file="$1" metadata_out="$2"
+    if ! python3 - "$cert_file" "$metadata_out" <<'PY'; then
+import base64
+import hashlib
+import json
+import subprocess
+import sys
+
+cert_path, output_path = sys.argv[1:]
+with open(cert_path, "rb") as handle:
+    certificate_pem = handle.read()
+try:
+    public_pem = subprocess.run(
+        ["openssl", "x509", "-pubkey", "-noout"], input=certificate_pem, check=True,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    ).stdout
+    public_der = subprocess.run(
+        ["openssl", "pkey", "-pubin", "-outform", "DER"], input=public_pem, check=True,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    ).stdout
+    certificate_der = subprocess.run(
+        ["openssl", "x509", "-outform", "DER"], input=certificate_pem, check=True,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    ).stdout
+    metadata = {
+        "cert_public_key_sha256": base64.b64encode(hashlib.sha256(public_der).digest()).decode("ascii"),
+        "cert_sha256": hashlib.sha256(certificate_der).hexdigest(),
+    }
+    with open(output_path, "w", encoding="utf-8") as handle:
+        json.dump(metadata, handle, separators=(",", ":"))
+except Exception as exc:
+    print("[ERROR] 无法计算证书固定值；未输出密钥内容。", file=sys.stderr)
+    raise SystemExit(1) from exc
+PY
+        die "无法计算证书固定值。"
+    fi
+    chmod 600 "$metadata_out"
+}
+
+prepare_state_for_publish() {
+    local input_state="$1" work_dir="$2"
+    cp -- "$input_state" "$work_dir/final-state.json"
+    chmod 600 "$work_dir/final-state.json"
+    local pending
+    pending="$(jq -r '.hysteria2.cert_pending' "$input_state")"
+    if [[ "$pending" == "true" ]]; then
+        local sni
+        sni="$(jq -r '.hysteria2.sni' "$input_state")"
+        generate_hy2_certificate "$sni" "$work_dir/hy2.key" "$work_dir/hy2.crt" "$work_dir/cert-meta.json"
+        if ! python3 - "$work_dir/final-state.json" "$work_dir/cert-meta.json" <<'PY'; then
+import json
+import os
+import sys
+import tempfile
+
+state_path, metadata_path = sys.argv[1:]
+with open(state_path, "r", encoding="utf-8") as handle:
+    state = json.load(handle)
+with open(metadata_path, "r", encoding="utf-8") as handle:
+    metadata = json.load(handle)
+state["hysteria2"].update(metadata)
+state["hysteria2"]["cert_pending"] = False
+directory = os.path.dirname(state_path)
+fd, temporary = tempfile.mkstemp(prefix=".state.", dir=directory)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+        json.dump(state, handle, ensure_ascii=False, indent=2)
+        handle.write("\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.chmod(temporary, 0o600)
+    os.replace(temporary, state_path)
+except Exception:
+    try:
+        os.unlink(temporary)
+    except FileNotFoundError:
+        pass
+    raise
+PY
+            die "无法记录新证书固定值；未发布任何文件。"
+        fi
+    fi
+}
+
+atomic_install_file() {
+    local source="$1" destination="$2" mode="$3" owner="$4" group="$5" temporary
+    temporary="$(mktemp "$(dirname -- "$destination")/.sb.tmp.XXXXXXXX")"
+    if ! cp -- "$source" "$temporary"; then
+        rm -f -- "$temporary"
+        return 1
+    fi
+    if ! chmod "$mode" "$temporary" || ! chown "$owner:$group" "$temporary"; then
+        rm -f -- "$temporary"
+        return 1
+    fi
+    if ! mv -f -- "$temporary" "$destination"; then
+        rm -f -- "$temporary"
+        return 1
+    fi
+}
+
+install_packages() {
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update
+    apt-get install -y --no-install-recommends \
+        curl ca-certificates jq ufw caddy openssl tar gzip \
+        python3 python3-yaml iproute2
+    command -v systemctl >/dev/null 2>&1 || die "systemctl 不可用。"
+    command -v sshd >/dev/null 2>&1 || die "OpenSSH 服务端未安装；无法安全配置 UFW。"
+    id caddy >/dev/null 2>&1 || die "Ubuntu caddy 包未创建 caddy 系统用户。"
+}
+
+backup_preexisting_configuration() {
+    local stage caddyfile_present=false sing_box_present=false
+    if [[ -e "$ORIGINAL_BACKUP" || -L "$ORIGINAL_BACKUP" ]]; then
+        if [[ -d "$ORIGINAL_BACKUP" && ! -L "$ORIGINAL_BACKUP" &&
+            -f "$ORIGINAL_BACKUP/original-manifest.json" && ! -L "$ORIGINAL_BACKUP/original-manifest.json" ]]; then
+            ok "检测到首次安装前原始配置备份；保留该备份且不覆盖。"
+            return 0
+        fi
+        return 1
+    fi
+
+    install -d -m 700 -o root -g root "$SNAPSHOT_ROOT" || return 1
+    stage="$(mktemp -d "$SNAPSHOT_ROOT/.original.XXXXXXXX")" || return 1
+    chmod 700 "$stage" || return 1
+    if [[ -e "$CADDYFILE" || -L "$CADDYFILE" ]]; then
+        cp -a -- "$CADDYFILE" "$stage/Caddyfile" || {
+            rm -rf -- "$stage"
+            return 1
+        }
+        caddyfile_present=true
+    fi
+    if [[ -e /etc/sing-box || -L /etc/sing-box ]]; then
+        cp -a -- /etc/sing-box "$stage/sing-box" || {
+            rm -rf -- "$stage"
+            return 1
+        }
+        sing_box_present=true
+    fi
+    chmod -R go-rwx -- "$stage" || {
+        rm -rf -- "$stage"
+        return 1
+    }
+    printf '%s\n' \
+        '{' \
+        '  "schema": 1,' \
+        "  \"created_at\": \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"," \
+        "  \"caddyfile_present\": $caddyfile_present," \
+        "  \"sing_box_path_present\": $sing_box_present" \
+        '}' \
+        > "$stage/original-manifest.json" || {
+        rm -rf -- "$stage"
+        return 1
+    }
+    chmod 600 "$stage/original-manifest.json" || {
+        rm -rf -- "$stage"
+        return 1
+    }
+    mv -T -- "$stage" "$ORIGINAL_BACKUP" || {
+        rm -rf -- "$stage"
+        return 1
+    }
+    ok "已备份安装前原始 Caddyfile 与 /etc/sing-box（存在时）；备份位于 /var/backups/sb/original-config。"
+}
+
+install_sing_box_binary() {
+    local arch expected archive url temp extracted actual
+    arch="$(host_arch)"
+    if [[ "$arch" == "amd64" ]]; then
+        expected="$SING_BOX_AMD64_SHA256"
+    else
+        expected="$SING_BOX_ARM64_SHA256"
+    fi
+    url="https://github.com/SagerNet/sing-box/releases/download/v${SING_BOX_VERSION}/sing-box-${SING_BOX_VERSION}-linux-${arch}.tar.gz"
+    temp="$(make_tmp)"
+    archive="$temp/sing-box.tar.gz"
+    say "下载官方 sing-box ${SING_BOX_VERSION}（${arch}）..."
+    curl -fL --retry 3 --retry-delay 2 --connect-timeout 10 -o "$archive" "$url" ||
+        die "下载 sing-box 官方发布包失败。"
+    actual="$(sha256sum "$archive" | awk '{print $1}')"
+    [[ "$actual" == "$expected" ]] || die "sing-box 发布包 SHA256 不匹配，拒绝安装。"
+    tar -xzf "$archive" -C "$temp" ||
+        die "无法解压已校验的 sing-box 发布包。"
+    extracted="$temp/sing-box-${SING_BOX_VERSION}-linux-${arch}/sing-box"
+    [[ -f "$extracted" && ! -L "$extracted" ]] || die "官方发布包中缺少预期二进制。"
+    atomic_install_file "$extracted" "$SING_BOX_BIN" 755 root root ||
+        die "无法安装 /usr/local/bin/sing-box。"
+    "$SING_BOX_BIN" version 2>/dev/null | grep -Fq "version ${SING_BOX_VERSION}" ||
+        die "已安装 sing-box 的版本不是 ${SING_BOX_VERSION}。"
+    ok "sing-box ${SING_BOX_VERSION} 已校验并安装。"
+}
+
+configure_clock_and_network() {
+    timedatectl set-timezone Asia/Shanghai || die "无法设置时区 Asia/Shanghai。"
+    timedatectl set-ntp true || die "无法开启 systemd NTP 校时。"
+
+    printf '%s\n' 'tcp_bbr' > /etc/modules-load.d/sb-bbr.conf
+    chmod 644 /etc/modules-load.d/sb-bbr.conf
+    modprobe tcp_bbr || die "内核无法加载 tcp_bbr 模块。"
+    printf '%s\n' \
+        '# Managed by SB' \
+        'net.core.default_qdisc=fq' \
+        'net.ipv4.tcp_congestion_control=bbr' \
+        > /etc/sysctl.d/99-sb-bbr.conf
+    printf '%s\n' \
+        '# Managed by SB' \
+        'net.ipv6.conf.all.disable_ipv6=1' \
+        'net.ipv6.conf.default.disable_ipv6=1' \
+        'net.ipv6.conf.lo.disable_ipv6=1' \
+        > /etc/sysctl.d/99-sb-disable-ipv6.conf
+    chmod 644 /etc/sysctl.d/99-sb-bbr.conf /etc/sysctl.d/99-sb-disable-ipv6.conf
+    sysctl -p /etc/sysctl.d/99-sb-bbr.conf >/dev/null ||
+        die "应用 BBR sysctl 参数失败。"
+    sysctl -p /etc/sysctl.d/99-sb-disable-ipv6.conf >/dev/null ||
+        die "应用 IPv6 禁用参数失败。"
+    [[ "$(cat /proc/sys/net/ipv4/tcp_congestion_control)" == "bbr" ]] ||
+        die "BBR 未生效。"
+}
+
+ensure_ssh_ufw_rules() {
+    local sshd_dump port
+    local -a ports=()
+    sshd_dump="$(sshd -T)" || die "sshd -T 失败，不能安全确定现有 SSH 端口；未改动 UFW。"
+    ports+=(22)
+    while IFS= read -r port; do
+        [[ -n "$port" ]] && ports+=("$port")
+    done < <(awk '$1 == "port" {print $2}' <<< "$sshd_dump")
+    if [[ -n "${SSH_CONNECTION:-}" ]]; then
+        read -r -a ssh_parts <<< "$SSH_CONNECTION"
+        if [[ ${#ssh_parts[@]} -ge 4 ]]; then
+            ports+=("${ssh_parts[3]}")
+        fi
+    fi
+    local -A seen=()
+    for port in "${ports[@]}"; do
+        validate_port "$port" || continue
+        [[ -z "${seen[$port]:-}" ]] || continue
+        seen[$port]=1
+        ufw allow "${port}/tcp" comment "SB SSH ${port}" >/dev/null ||
+            die "添加 SSH 防火墙规则失败（端口 ${port}）；未重置现有规则。"
+    done
+}
+
+ensure_ufw_service_ports() {
+    local state_file="$1" reality_port hy2_port sub_port
+    reality_port="$(jq -r '.reality.listen_port' "$state_file")"
+    hy2_port="$(jq -r '.hysteria2.listen_port' "$state_file")"
+    sub_port="$(jq -r '.subscription.port' "$state_file")"
+    ufw allow "${reality_port}/tcp" comment "SB Reality" >/dev/null || return 1
+    ufw allow "${hy2_port}/udp" comment "SB Hysteria2" >/dev/null || return 1
+    ufw allow "${sub_port}/tcp" comment "SB subscription" >/dev/null || return 1
+}
+
+configure_ufw() {
+    local state_file="$1"
+    command -v ufw >/dev/null 2>&1 || die "找不到 ufw。"
+    ensure_ssh_ufw_rules
+    ensure_ufw_service_ports "$state_file" ||
+        die "添加 SB 服务防火墙规则失败；未重置现有规则。"
+    ufw default deny incoming >/dev/null || die "无法设置 UFW 默认入站策略。"
+    ufw default allow outgoing >/dev/null || die "无法设置 UFW 默认出站策略。"
+    ufw --force enable >/dev/null || die "无法启用 UFW。"
+    ok "UFW 已启用；保留了所有已有规则。"
+}
+
+prepare_directories() {
+    install -d -m 700 -o root -g root "$STATE_DIR"
+    install -d -m 700 -o root -g root "$SERVER_CONFIG_DIR"
+    install -d -m 750 -o root -g caddy "$SB_LIB_DIR"
+    install -d -m 750 -o root -g caddy "$SUB_ROOT"
+    install -d -m 700 -o root -g root "$SNAPSHOT_ROOT"
+    install -d -m 755 -o root -g root /etc/caddy
+    install -d -m 755 -o root -g root /etc/systemd/system
+}
+
+install_sing_box_unit() {
+    local temporary
+    temporary="$(mktemp /etc/systemd/system/.sing-box.service.XXXXXXXX)"
+    printf '%s\n' \
+        '[Unit]' \
+        'Description=sing-box SB server' \
+        'Wants=network-online.target' \
+        'After=network-online.target' \
+        '' \
+        '[Service]' \
+        'Type=simple' \
+        "ExecStart=$SING_BOX_BIN run -c $SERVER_CONFIG" \
+        'Restart=on-failure' \
+        'RestartSec=3' \
+        'LimitNOFILE=1048576' \
+        'NoNewPrivileges=true' \
+        'PrivateTmp=true' \
+        'ProtectHome=true' \
+        'ProtectSystem=full' \
+        '' \
+        '[Install]' \
+        'WantedBy=multi-user.target' \
+        > "$temporary"
+    chmod 644 "$temporary"
+    chown root:root "$temporary"
+    mv -f -- "$temporary" "$SING_BOX_SERVICE"
+    systemctl daemon-reload
+    systemctl enable sing-box.service >/dev/null
+    systemctl enable caddy.service >/dev/null
+}
+
+install_self() {
+    local source destination temporary
+    source="$(canonical_path "$0")"
+    destination="$(canonical_path "$SELF_PATH" 2>/dev/null || true)"
+    if [[ -n "$destination" && "$source" == "$destination" ]]; then
+        chmod 755 "$SELF_PATH"
+        return 0
+    fi
+    temporary="$(mktemp /usr/local/bin/.sb.XXXXXXXX)"
+    cp -- "$source" "$temporary"
+    chmod 755 "$temporary"
+    chown root:root "$temporary"
+    mv -f -- "$temporary" "$SELF_PATH"
+    ok "命令已安装：$SELF_PATH"
+}
+
+snapshot_validate() {
+    local snapshot="$1"
+    python3 - "$snapshot" <<'PY'
+import hashlib
+import json
+import os
+import re
+import sys
+
+root = os.path.abspath(sys.argv[1])
+manifest_path = os.path.join(root, "manifest.json")
+
+def fail(message):
+    raise SystemExit("快照校验失败：" + message)
+
+try:
+    with open(manifest_path, "r", encoding="utf-8") as handle:
+        manifest = json.load(handle)
+except Exception:
+    fail("manifest.json 不存在或损坏")
+if manifest.get("schema") != 1:
+    fail("manifest schema")
+entries = manifest.get("files")
+if not isinstance(entries, list) or not entries:
+    fail("manifest files")
+listed = {}
+for entry in entries:
+    if not isinstance(entry, dict):
+        fail("manifest entry")
+    path = entry.get("path")
+    digest = entry.get("sha256")
+    if not isinstance(path, str) or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        fail("manifest 字段")
+    normalized = os.path.normpath(path)
+    if path.startswith("/") or normalized != path or path == ".." or path.startswith("../") or "\\" in path:
+        fail("manifest 路径")
+    if path in listed:
+        fail("manifest 重复路径")
+    listed[path] = digest
+
+actual = set()
+for directory, dirs, files in os.walk(root, followlinks=False):
+    for name in dirs + files:
+        full = os.path.join(directory, name)
+        if os.path.islink(full):
+            fail("快照包含符号链接")
+    for name in files:
+        relative = os.path.relpath(os.path.join(directory, name), root).replace(os.sep, "/")
+        if relative == "manifest.json":
+            continue
+        actual.add(relative)
+if actual != set(listed):
+    fail("文件清单与目录不一致")
+for relative, expected in listed.items():
+    full = os.path.join(root, *relative.split("/"))
+    digest = hashlib.sha256()
+    with open(full, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    if digest.hexdigest() != expected:
+        fail("文件哈希不匹配：" + relative)
+
+required = {"state.json", "applied-state.json", "config.json", "Caddyfile", "hy2.crt", "hy2.key"}
+if not required.issubset(actual):
+    fail("缺少必要文件")
+try:
+    state = json.load(open(os.path.join(root, "state.json"), encoding="utf-8"))
+    applied = json.load(open(os.path.join(root, "applied-state.json"), encoding="utf-8"))
+except Exception:
+    fail("状态 JSON")
+token = applied.get("subscription", {}).get("token", "")
+if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{16,128}", token):
+    fail("token")
+token_files = {
+    f"sub/{token}/sing-box.json",
+    f"sub/{token}/mihomo.yaml",
+    f"sub/{token}/shadowrocket.txt",
+}
+if not token_files.issubset(actual):
+    fail("缺少订阅文件")
+if any(path.startswith("sub/") and path not in token_files for path in actual):
+    fail("存在不属于当前 token 的订阅文件")
+if state.get("subscription", {}).get("token") == "":
+    fail("state token")
+PY
+}
+
+create_snapshot() {
+    local snapshot="$1" id="$2" temporary
+    [[ ! -e "$snapshot" ]] || return 1
+    install -d -m 700 -o root -g root "$snapshot"
+    cp -- "$STATE_FILE" "$snapshot/state.json" || return 1
+    cp -- "$APPLIED_STATE" "$snapshot/applied-state.json" || return 1
+    cp -- "$SERVER_CONFIG" "$snapshot/config.json" || return 1
+    cp -- "$CADDYFILE" "$snapshot/Caddyfile" || return 1
+    cp -- "$HY2_CERT" "$snapshot/hy2.crt" || return 1
+    cp -- "$HY2_KEY" "$snapshot/hy2.key" || return 1
+    install -d -m 750 -o root -g root "$snapshot/sub" || return 1
+    cp -a -- "$SUB_ROOT/." "$snapshot/sub/" || return 1
+    chmod -R go-rwx "$snapshot"
+    python3 - "$snapshot" "$id" <<'PY' || return 1
+import datetime
+import hashlib
+import json
+import os
+import sys
+
+root, identifier = sys.argv[1:]
+files = []
+for directory, _, names in os.walk(root, followlinks=False):
+    for name in sorted(names):
+        full = os.path.join(directory, name)
+        relative = os.path.relpath(full, root).replace(os.sep, "/")
+        if relative == "manifest.json":
+            continue
+        digest = hashlib.sha256()
+        with open(full, "rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        files.append({"path": relative, "sha256": digest.hexdigest()})
+files.sort(key=lambda item: item["path"])
+manifest = {
+    "schema": 1,
+    "id": identifier,
+    "created_at": datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+    "files": files,
+}
+with open(os.path.join(root, "manifest.json"), "w", encoding="utf-8", newline="\n") as handle:
+    json.dump(manifest, handle, ensure_ascii=False, indent=2)
+    handle.write("\n")
+os.chmod(os.path.join(root, "manifest.json"), 0o600)
+PY
+    snapshot_validate "$snapshot" || return 1
+}
+
+snapshot_id_new() {
+    printf '%s-%s\n' "$(date -u +%Y%m%dT%H%M%SZ)" "$(openssl rand -hex 3)"
+}
+
+reset_subscription_directory() {
+    [[ "$(canonical_path "$SUB_ROOT")" == "$SUB_ROOT" && ! -L "$SUB_ROOT" ]] || return 1
+    find "$SUB_ROOT" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+}
+
+restore_snapshot_payload() {
+    local snapshot="$1" restore_dir
+    snapshot_validate "$snapshot" || return 1
+    atomic_install_file "$snapshot/state.json" "$STATE_FILE" 600 root root || return 1
+    atomic_install_file "$snapshot/applied-state.json" "$APPLIED_STATE" 600 root root || return 1
+    atomic_install_file "$snapshot/config.json" "$SERVER_CONFIG" 600 root root || return 1
+    atomic_install_file "$snapshot/Caddyfile" "$CADDYFILE" 644 root root || return 1
+    atomic_install_file "$snapshot/hy2.crt" "$HY2_CERT" 600 root root || return 1
+    atomic_install_file "$snapshot/hy2.key" "$HY2_KEY" 600 root root || return 1
+    restore_dir="$(mktemp -d /var/lib/sb/.restore.XXXXXXXX)" || return 1
+    cp -a -- "$snapshot/sub/." "$restore_dir/" || {
+        rm -rf -- "$restore_dir"
+        return 1
+    }
+    chown root:caddy "$restore_dir"
+    chmod 750 "$restore_dir"
+    find "$restore_dir" -type d -exec chown root:caddy {} + -exec chmod 750 {} + || return 1
+    find "$restore_dir" -type f -exec chown root:caddy {} + -exec chmod 640 {} + || return 1
+    reset_subscription_directory || return 1
+    find "$restore_dir" -mindepth 1 -maxdepth 1 -exec mv -t "$SUB_ROOT" -- {} + || return 1
+    rmdir -- "$restore_dir" || return 1
+}
+
+wait_service_active() {
+    local service="$1" attempt
+    for ((attempt = 0; attempt < 40; attempt++)); do
+        systemctl is-active --quiet "$service" && return 0
+        sleep 0.25
+    done
+    return 1
+}
+
+curl_subscription_once() {
+    local token="$1" filename="$2" port="$3" url code
+    url="http://127.0.0.1:${port}/${token}/${filename}"
+    code="$(printf 'url = "%s"\n' "$url" |
+        curl --config - -fsS --noproxy '*' --connect-timeout 2 --max-time 5 \
+            -o /dev/null -w '%{http_code}' 2>/dev/null || true)"
+    unset url
+    [[ "$code" == "200" ]]
+}
+
+check_subscriptions_http() {
+    local state_file="$1" attempt file
+    local token port
+    token="$(jq -r '.subscription.token' "$state_file")"
+    port="$(jq -r '.subscription.port' "$state_file")"
+    for ((attempt = 0; attempt < 20; attempt++)); do
+        local good=1
+        for file in sing-box.json mihomo.yaml shadowrocket.txt; do
+            curl_subscription_once "$token" "$file" "$port" || good=0
+        done
+        [[ "$good" == "1" ]] && return 0
+        sleep 0.25
+    done
+    return 1
+}
+
+deploy_render_dir() {
+    local work_dir="$1" final_state="$2" has_new_cert="$3"
+    local token publish_root new_dir old_dir item base
+    token="$(jq -r '.subscription.token' "$final_state")"
+    if [[ "$has_new_cert" == "1" ]]; then
+        atomic_install_file "$work_dir/hy2.key" "$HY2_KEY" 600 root root || return 1
+        atomic_install_file "$work_dir/hy2.crt" "$HY2_CERT" 600 root root || return 1
+    fi
+    atomic_install_file "$work_dir/config.json" "$SERVER_CONFIG" 600 root root || return 1
+    atomic_install_file "$work_dir/Caddyfile" "$CADDYFILE" 644 root root || return 1
+
+    publish_root="$(mktemp -d /var/lib/sb/.publish.XXXXXXXX)" || return 1
+    chown root:root "$publish_root"
+    chmod 700 "$publish_root"
+    new_dir="$publish_root/new/$token"
+    old_dir="$publish_root/old"
+    install -d -m 750 -o root -g caddy "$publish_root/new" "$new_dir" "$old_dir" || return 1
+    for item in sing-box.json mihomo.yaml shadowrocket.txt; do
+        cp -- "$work_dir/$item" "$new_dir/$item" || return 1
+        chown root:caddy "$new_dir/$item" || return 1
+        chmod 640 "$new_dir/$item" || return 1
+    done
+    shopt -s nullglob dotglob
+    for item in "$SUB_ROOT"/*; do
+        base="$(basename -- "$item")"
+        [[ "$base" != "." && "$base" != ".." ]] || continue
+        mv -- "$item" "$old_dir/$base" || {
+            shopt -u nullglob dotglob
+            return 1
+        }
+    done
+    shopt -u nullglob dotglob
+    mv -- "$new_dir" "$SUB_ROOT/$token" || return 1
+    chown root:caddy "$SUB_ROOT/$token"
+    chmod 750 "$SUB_ROOT/$token"
+
+    systemctl restart sing-box.service || return 1
+    systemctl restart caddy.service || return 1
+    wait_service_active sing-box.service || return 1
+    wait_service_active caddy.service || return 1
+    check_subscriptions_http "$final_state" || return 1
+
+    atomic_install_file "$final_state" "$STATE_FILE" 600 root root || return 1
+    atomic_install_file "$final_state" "$APPLIED_STATE" 600 root root || return 1
+    rm -rf -- "$publish_root"
+}
+
+verify_live_services() {
+    local state_file="$1"
+    systemctl restart sing-box.service || return 1
+    systemctl restart caddy.service || return 1
+    wait_service_active sing-box.service || return 1
+    wait_service_active caddy.service || return 1
+    [[ -f "$SERVER_CONFIG" && ! -L "$SERVER_CONFIG" ]] || return 1
+    "$SING_BOX_BIN" check -c "$SERVER_CONFIG" >/dev/null 2>&1 || return 1
+    caddy validate --config "$CADDYFILE" --adapter caddyfile >/dev/null 2>&1 || return 1
+    check_subscriptions_http "$state_file"
+}
+
+restore_and_verify() {
+    local snapshot="$1" snapshot_applied
+    snapshot_validate "$snapshot" || return 1
+    snapshot_applied="$(make_tmp)/applied-state.json"
+    cp -- "$snapshot/applied-state.json" "$snapshot_applied"
+    restore_snapshot_payload "$snapshot" || return 1
+    ensure_ufw_service_ports "$snapshot_applied" || return 1
+    verify_live_services "$snapshot_applied"
+}
+
+prune_snapshots() {
+    local count=0 item
+    local -a snapshots=()
+    shopt -s nullglob
+    for item in "$SNAPSHOT_ROOT"/*; do
+        [[ -d "$item" && ! -L "$item" && -f "$item/manifest.json" ]] || continue
+        snapshots+=("$(basename -- "$item")")
+    done
+    shopt -u nullglob
+    if [[ ${#snapshots[@]} -gt 0 ]]; then
+        mapfile -t snapshots < <(printf '%s\n' "${snapshots[@]}" | sort -r)
+        for item in "${snapshots[@]}"; do
+            count=$((count + 1))
+            if (( count > 10 )); then
+                case "$item" in
+                    *[!A-Za-z0-9_.-]*|.*) continue ;;
+                esac
+                rm -rf -- "${SNAPSHOT_ROOT:?}/$item"
+            fi
+        done
+    fi
+}
+
+perform_apply() {
+    local allow_initial="$1"
+    local work_dir final_state snapshot_id snapshot_dir had_snapshot=0 cert_generated=0
+    require_state
+    if [[ "$allow_initial" != "1" ]]; then
+        require_applied
+    fi
+    [[ -x "$SING_BOX_BIN" ]] || die "缺少 /usr/local/bin/sing-box；请重新运行 install。"
+    command -v caddy >/dev/null 2>&1 || die "缺少 Ubuntu caddy 包；请重新运行 install。"
+
+    work_dir="$(make_tmp)"
+    prepare_state_for_publish "$STATE_FILE" "$work_dir"
+    final_state="$work_dir/final-state.json"
+    [[ -f "$work_dir/hy2.crt" ]] && cert_generated=1
+    validate_state_file "$final_state"
+    if [[ "$cert_generated" == "0" ]]; then
+        certificate_metadata "$HY2_CERT" "$work_dir/current-cert-meta.json"
+        jq -e --slurpfile meta "$work_dir/current-cert-meta.json" \
+            '.hysteria2.cert_sha256 == $meta[0].cert_sha256 and .hysteria2.cert_public_key_sha256 == $meta[0].cert_public_key_sha256' \
+            "$final_state" >/dev/null ||
+            die "当前 Hysteria2 证书与 state 固定值不一致；请运行 sb client rotate cert 后重试。"
+    fi
+    render_state "$final_state" "$work_dir/render"
+    if [[ "$cert_generated" == "1" ]]; then
+        SB_VALIDATE_CERT_DIR="$work_dir" SB_VALIDATE_CADDY_REQUIRED=1 \
+            validate_render_dir "$work_dir/render" "$final_state"
+    else
+        SB_VALIDATE_CADDY_REQUIRED=1 validate_render_dir "$work_dir/render" "$final_state"
+    fi
+    ensure_ufw_service_ports "$final_state" ||
+        die "无法为待发布端口添加 UFW 规则；现有发布未改动。"
+
+    if [[ -f "$APPLIED_STATE" && ! -L "$APPLIED_STATE" ]]; then
+        snapshot_id="$(snapshot_id_new)"
+        snapshot_dir="$SNAPSHOT_ROOT/$snapshot_id"
+        create_snapshot "$snapshot_dir" "$snapshot_id" ||
+            die "无法创建发布前快照；为保护当前版本，已中止发布。"
+        had_snapshot=1
+    elif [[ "$allow_initial" != "1" ]]; then
+        die "尚无成功发布的版本；请重新运行 sudo bash sb.sh install 恢复。"
+    fi
+
+    if deploy_render_dir "$work_dir/render" "$final_state" "$cert_generated"; then
+        if [[ "$had_snapshot" == "1" ]]; then
+            prune_snapshots || warn "发布成功，但裁剪旧快照时出现警告。"
+        fi
+        ok "新版本已发布并通过服务检查。"
+        return 0
+    fi
+
+    find "$SB_LIB_DIR" -mindepth 1 -maxdepth 1 -type d -name '.publish.*' \
+        -exec rm -rf -- {} + 2>/dev/null || true
+    if [[ "$had_snapshot" == "1" ]]; then
+        warn "新版本部署或检查失败，正在恢复发布前快照..."
+        if restore_and_verify "$snapshot_dir"; then
+            prune_snapshots || warn "自动回滚成功，但裁剪旧快照时出现警告。"
+            die "发布失败；已自动回滚到发布前版本。请查看 sb logs / sb doctor 后重试。"
+        fi
+        die "发布失败，而且自动回滚后的服务检查也未通过；请立即运行 sb doctor 并保留 /var/backups/sb。"
+    fi
+    die "首次发布失败。state.json 已保留且不会标记为成功；修复原因后重新运行 sudo bash sb.sh install。"
+}
+
+cmd_apply() {
+    [[ $# -eq 0 ]] || die "用法：sb apply"
+    require_runtime
+    perform_apply 0
+}
+
+ensure_initial_certificate_exists() {
+    local temporary metadata need_rotation=0
+    metadata="$(make_tmp)/cert-meta.json"
+    if [[ ! -s "$HY2_CERT" || ! -s "$HY2_KEY" ]] || ! certificate_metadata "$HY2_CERT" "$metadata"; then
+        need_rotation=1
+    elif ! jq -e --slurpfile meta "$metadata" \
+        '.hysteria2.cert_sha256 == $meta[0].cert_sha256 and .hysteria2.cert_public_key_sha256 == $meta[0].cert_public_key_sha256' \
+        "$STATE_FILE" >/dev/null; then
+        need_rotation=1
+    fi
+    if [[ "$need_rotation" == "0" ]]; then
+        return 0
+    fi
+    [[ ! -e "$APPLIED_STATE" ]] ||
+        die "已发布版本的 Hysteria2 证书缺失或与 state 不一致；请先选择完整快照执行 sb rollback。"
+    temporary="$(mktemp "$STATE_DIR/.state.XXXXXXXX")"
+    jq '.hysteria2.cert_pending = true' "$STATE_FILE" > "$temporary"
+    chmod 600 "$temporary"
+    mv -f -- "$temporary" "$STATE_FILE"
+}
+
+cmd_install() {
+    [[ $# -eq 0 ]] || die "用法：sudo bash sb.sh install"
+    require_runtime
+    host_arch >/dev/null
+    backup_preexisting_configuration ||
+        die "无法创建首次安装前原始配置备份；为避免覆盖现有配置，安装已中止。"
+    install_packages
+    install_sing_box_binary
+    install_self
+    configure_clock_and_network
+    prepare_directories
+    install_sing_box_unit
+
+    local sni="${SB_HY2_SNI:-www.apple.com}" reality_port hy2_port subscription_port
+    validate_hostname "$sni" || die "SB_HY2_SNI 不是合法主机名；未修改状态。"
+
+    if [[ ! -f "$STATE_FILE" ]]; then
+        local public_ip target initial_state
+        public_ip="$(select_public_ip)"
+        target="$(choose_reality_target)"
+        initial_state="$(mktemp "$STATE_DIR/.initial-state.XXXXXXXX")"
+        create_initial_state "$initial_state" "$public_ip" "$target" "$sni"
+        validate_state_file "$initial_state"
+        chmod 600 "$initial_state"
+        mv -f -- "$initial_state" "$STATE_FILE"
+        ok "已生成初始状态（凭据未显示）。"
+    else
+        require_state
+        ok "检测到现有 /etc/sb/state.json；保留现有凭据与配置参数。"
+    fi
+
+    ensure_initial_certificate_exists
+    configure_ufw "$STATE_FILE"
+    install_sing_box_unit
+
+    if [[ -f "$APPLIED_STATE" ]]; then
+        perform_apply 0
+    else
+        perform_apply 1
+    fi
+    systemctl enable --now caddy.service >/dev/null || die "无法启用并启动 Caddy。"
+    systemctl enable --now sing-box.service >/dev/null || die "无法启用并启动 sing-box。"
+    wait_service_active caddy.service || die "Caddy 最终状态不是 active。"
+    wait_service_active sing-box.service || die "sing-box 最终状态不是 active。"
+    reality_port="$(jq -r '.reality.listen_port' "$STATE_FILE")"
+    hy2_port="$(jq -r '.hysteria2.listen_port' "$STATE_FILE")"
+    subscription_port="$(jq -r '.subscription.port' "$STATE_FILE")"
+
+    say ""
+    ok "SB 安装完成。以下订阅链接含访问 token，请勿公开分享："
+    cmd_links
+    say ""
+    say "AWS 安全组需放行：TCP 22（以及 sshd 的其他端口）、TCP ${reality_port}、UDP ${hy2_port}、TCP ${subscription_port}。"
+    say "安全组不会被本工具修改。"
+    say "下一步：运行 sudo sb doctor 检查服务；运行 sudo sb 打开管理菜单。"
+}
+
+cmd_rollback_list() {
+    local item id
+    local -a snapshots=()
+    shopt -s nullglob
+    for item in "$SNAPSHOT_ROOT"/*; do
+        [[ -d "$item" && ! -L "$item" && -f "$item/manifest.json" ]] || continue
+        snapshots+=("$(basename -- "$item")")
+    done
+    shopt -u nullglob
+    if [[ ${#snapshots[@]} -eq 0 ]]; then
+        say "没有可用快照。"
+        return 0
+    fi
+    mapfile -t snapshots < <(printf '%s\n' "${snapshots[@]}" | sort -r)
+    say "可用快照（最新在前）："
+    for id in "${snapshots[@]}"; do
+        say "  $id"
+    done
+}
+
+latest_snapshot() {
+    local item
+    local -a snapshots=()
+    shopt -s nullglob
+    for item in "$SNAPSHOT_ROOT"/*; do
+        [[ -d "$item" && ! -L "$item" && -f "$item/manifest.json" ]] || continue
+        snapshots+=("$(basename -- "$item")")
+    done
+    shopt -u nullglob
+    [[ ${#snapshots[@]} -gt 0 ]] || return 1
+    printf '%s\n' "${snapshots[@]}" | sort -r | head -n 1
+}
+
+cmd_rollback() {
+    require_runtime
+    if [[ $# -eq 1 && "$1" == "--list" ]]; then
+        cmd_rollback_list
+        return 0
+    fi
+    [[ $# -le 1 ]] || die "用法：sb rollback [快照] | sb rollback --list"
+    local requested="${1:-}" selected txn safe_snapshot safe_id
+    if [[ -z "$requested" ]]; then
+        requested="$(latest_snapshot)" || die "没有可用快照。"
+    fi
+    [[ "$requested" =~ ^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}$ ]] ||
+        die "快照名称格式无效。"
+    selected="$SNAPSHOT_ROOT/$requested"
+    [[ -d "$selected" && ! -L "$selected" ]] || die "指定快照不存在。"
+    snapshot_validate "$selected" || die "指定快照不完整或已损坏，未恢复任何文件。"
+
+    txn="$(mktemp -d /var/backups/sb/.txn.XXXXXXXX)"
+    chmod 700 "$txn"
+    safe_id="rollback-$(snapshot_id_new)"
+    safe_snapshot="$txn/current"
+    local have_safe=0
+    if create_snapshot "$safe_snapshot" "$safe_id"; then
+        have_safe=1
+    else
+        rm -rf -- "$safe_snapshot"
+        warn "当前 state/服务文件不完整，无法创建回滚前安全快照；将直接恢复目标快照。"
+    fi
+
+    if restore_and_verify "$selected"; then
+        rm -rf -- "$txn"
+        ok "已恢复到快照 $requested，服务、配置和订阅均通过检查。"
+        return 0
+    fi
+    warn "目标快照恢复后检查失败，正在恢复回滚前的当前版本..."
+    if [[ "$have_safe" == "1" ]] && restore_and_verify "$safe_snapshot"; then
+        rm -rf -- "$txn"
+        die "回滚失败；已安全恢复回滚前版本。目标快照可能与该主机环境不兼容。"
+    fi
+    if [[ "$have_safe" == "1" ]]; then
+        die "回滚和恢复当前版本均未通过检查；请立即运行 sb doctor，安全快照仍保留在 $safe_snapshot。"
+    fi
+    rm -rf -- "$txn"
+    die "目标快照恢复后检查失败，且不存在可用的回滚前安全快照；请立即运行 sb doctor。"
+}
+
+service_state() {
+    local service="$1"
+    if systemctl is-active --quiet "$service" 2>/dev/null; then
+        printf 'active\n'
+    else
+        systemctl is-active "$service" 2>/dev/null || true
+    fi
+}
+
+cmd_status() {
+    [[ $# -eq 0 ]] || die "用法：sb status"
+    require_runtime
+    require_state
+    local sing_state caddy_state state_sum
+    sing_state="$(service_state sing-box)"
+    caddy_state="$(service_state caddy)"
+    if [[ -f "$APPLIED_STATE" ]] && cmp -s -- "$STATE_FILE" "$APPLIED_STATE"; then
+        state_sum="state.json 与 applied-state.json 一致"
+    elif [[ -f "$APPLIED_STATE" ]]; then
+        state_sum="存在尚未发布的修改（state 与 applied-state 不同）"
+    else
+        state_sum="尚无成功发布版本；请重新运行 install"
+    fi
+    say "SB ${SB_VERSION} / sing-box ${SING_BOX_VERSION}"
+    say "sing-box 服务：${sing_state:-unknown}"
+    say "Caddy 服务：${caddy_state:-unknown}"
+    say "状态：${state_sum}"
+    say "公网 IPv4：$(jq -r '.public_ip' "$STATE_FILE")"
+    say "Reality：$(jq -r '.reality.target' "$STATE_FILE"):443 / 监听 TCP $(jq -r '.reality.listen_port' "$STATE_FILE") / 指纹 $(jq -r '.reality.fingerprint' "$STATE_FILE")"
+    say "Hysteria2：$(jq -r '.hysteria2.sni' "$STATE_FILE") / 监听 UDP $(jq -r '.hysteria2.listen_port' "$STATE_FILE") / 证书待轮换 $(jq -r '.hysteria2.cert_pending' "$STATE_FILE")"
+    say "订阅：HTTP TCP $(jq -r '.subscription.port' "$STATE_FILE") / 默认模式 $(jq -r '.default_mode' "$STATE_FILE")"
+    if [[ -d "$SNAPSHOT_ROOT" ]]; then
+        local -a snapshots=()
+        local item
+        shopt -s nullglob
+        for item in "$SNAPSHOT_ROOT"/*; do
+            [[ -d "$item" && -f "$item/manifest.json" ]] && snapshots+=("$item")
+        done
+        shopt -u nullglob
+        say "可用快照：${#snapshots[@]} 个"
+    fi
+}
+
+cmd_links() {
+    [[ $# -eq 0 ]] || die "用法：sb links"
+    require_state
+    local public_ip port token
+    public_ip="$(jq -r '.public_ip' "$STATE_FILE")"
+    port="$(jq -r '.subscription.port' "$STATE_FILE")"
+    token="$(jq -r '.subscription.token' "$STATE_FILE")"
+    say "SFA / SFW  sing-box.json：    http://${public_ip}:${port}/${token}/sing-box.json"
+    say "FlClash         mihomo.yaml： http://${public_ip}:${port}/${token}/mihomo.yaml"
+    say "Shadowrocket    shadowrocket.txt：http://${public_ip}:${port}/${token}/shadowrocket.txt"
+    unset token
+}
+
+cmd_target_test() {
+    [[ $# -le 1 ]] || die "用法：sb target test [host]"
+    local host
+    if [[ $# -eq 1 ]]; then
+        host="$1"
+        validate_hostname "$host" || die "目标站不是合法主机名。"
+        if target_supports_reality "$host"; then
+            say "$host：支持 TLS 1.3 + ALPN h2"
+            return 0
+        fi
+        say "$host：不支持或连接失败（需要 TLS 1.3 + ALPN h2）"
+        return 1
+    fi
+    local candidate any=0
+    for candidate in "${TARGET_CANDIDATES[@]}"; do
+        if target_supports_reality "$candidate"; then
+            say "$candidate：支持 TLS 1.3 + ALPN h2"
+            any=1
+        else
+            say "$candidate：不满足要求或连接失败"
+        fi
+    done
+    [[ "$any" == "1" ]]
+}
+
+cmd_creds() {
+    [[ $# -eq 0 ]] || die "用法：sb creds"
+    require_state
+    say "以下内容属于访问凭据；不会写入普通日志。请在可信终端查看。"
+    say "Reality UUID：$(jq -r '.reality.uuid' "$STATE_FILE")"
+    say "Reality short_id：$(jq -r '.reality.short_id' "$STATE_FILE")"
+    say "Reality private_key：$(jq -r '.reality.private_key' "$STATE_FILE")"
+    say "Hysteria2 password：$(jq -r '.hysteria2.password' "$STATE_FILE")"
+    say "Subscription token：$(jq -r '.subscription.token' "$STATE_FILE")"
+}
+
+server_config_redacted() {
+    require_state
+    [[ -f "$SERVER_CONFIG" ]] || die "服务端配置不存在；请先执行 install 或 apply。"
+    jq '
+      (.inbounds[]? | select(.type == "vless") | .users[]?.uuid) = "<redacted>" |
+      (.inbounds[]? | select(.type == "vless") | .tls.reality.private_key) = "<redacted>" |
+      (.inbounds[]? | select(.type == "vless") | .tls.reality.short_id) = ["<redacted>"] |
+      (.inbounds[]? | select(.type == "hysteria2") | .users[]?.password) = "<redacted>"
+    ' "$SERVER_CONFIG"
+}
+
+cmd_client_show() {
+    [[ $# -eq 0 ]] || die "用法：sb client show"
+    require_state
+    local state_file="$STATE_FILE"
+    say "Public IP：$(jq -r '.public_ip' "$state_file")"
+    say "Reality target：$(jq -r '.reality.target' "$state_file")"
+    say "Reality port：$(jq -r '.reality.listen_port' "$state_file")"
+    say "Reality uTLS fingerprint：$(jq -r '.reality.fingerprint' "$state_file")"
+    say "Hysteria2 port：$(jq -r '.hysteria2.listen_port' "$state_file")"
+    say "Hysteria2 SNI：$(jq -r '.hysteria2.sni' "$state_file")"
+    say "Subscription port：$(jq -r '.subscription.port' "$state_file")"
+    say "Default mode：$(jq -r '.default_mode' "$state_file")"
+    say "Hysteria2 certificate pin 已配置（值不在普通状态输出中显示）"
+    say "UUID、密码和 token 请使用 sudo sb creds 明确查看；订阅文件默认只选择 Reality。"
+}
+
+state_set_key() {
+    local key="$1" value="$2" value_file temporary old_value
+    value_file="$(make_tmp)/value"
+    printf '%s' "$value" > "$value_file"
+    chmod 600 "$value_file"
+    temporary="$(mktemp "$STATE_DIR/.state.XXXXXXXX")"
+    case "$key" in
+        target)
+            jq --rawfile value "$value_file" '.reality.target = $value' "$STATE_FILE" > "$temporary"
+            ;;
+        hy2-sni)
+            old_value="$(jq -r '.hysteria2.sni' "$STATE_FILE")"
+            if [[ "$old_value" == "$value" ]]; then
+                jq '.hysteria2.sni = .hysteria2.sni' "$STATE_FILE" > "$temporary"
+            else
+                jq --rawfile value "$value_file" \
+                    '.hysteria2.sni = $value | .hysteria2.cert_pending = true' \
+                    "$STATE_FILE" > "$temporary"
+            fi
+            ;;
+        fingerprint)
+            jq --rawfile value "$value_file" '.reality.fingerprint = $value' "$STATE_FILE" > "$temporary"
+            ;;
+        reality-port)
+            jq --argjson value "$value" '.reality.listen_port = $value' "$STATE_FILE" > "$temporary"
+            ;;
+        hy2-port)
+            jq --argjson value "$value" '.hysteria2.listen_port = $value' "$STATE_FILE" > "$temporary"
+            ;;
+        subscription-port)
+            jq --argjson value "$value" '.subscription.port = $value' "$STATE_FILE" > "$temporary"
+            ;;
+        public-ip)
+            jq --rawfile value "$value_file" '.public_ip = $value' "$STATE_FILE" > "$temporary"
+            ;;
+        default-mode)
+            jq --rawfile value "$value_file" '.default_mode = $value' "$STATE_FILE" > "$temporary"
+            ;;
+        *)
+            rm -f -- "$temporary" "$value_file"
+            return 1
+            ;;
+    esac
+    chmod 600 "$temporary"
+    validate_state_file "$temporary"
+    mv -f -- "$temporary" "$STATE_FILE"
+    unset value
+}
+
+state_set_credential() {
+    local jq_filter="$1" value="$2" value_file temporary
+    value_file="$(make_tmp)/secret-value"
+    printf '%s' "$value" > "$value_file"
+    chmod 600 "$value_file"
+    temporary="$(mktemp "$STATE_DIR/.state.XXXXXXXX")"
+    jq --rawfile value "$value_file" "$jq_filter" "$STATE_FILE" > "$temporary"
+    chmod 600 "$temporary"
+    validate_state_file "$temporary"
+    mv -f -- "$temporary" "$STATE_FILE"
+    unset value
+}
+
+cmd_client_set() {
+    require_runtime
+    require_state
+    local no_apply=0
+    if [[ $# -ge 1 && "${!#}" == "--no-apply" ]]; then
+        no_apply=1
+        set -- "${@:1:$(($# - 1))}"
+    fi
+    [[ $# -eq 2 ]] || die "用法：sb client set <key> <value> [--no-apply]"
+    local key="$1" value="$2" reality_port hy2_port sub_port
+    if [[ "$no_apply" != "1" ]]; then
+        require_applied
+    fi
+    case "$key" in
+        target)
+            value="${value,,}"
+            validate_hostname "$value" || die "target 必须是合法主机名。"
+            if [[ "${SB_FORCE:-0}" != "1" ]] && ! target_supports_reality "$value"; then
+                die "目标站未通过 TLS 1.3 + ALPN h2 测试；state 未修改。"
+            fi
+            ;;
+        hy2-sni)
+            value="${value,,}"
+            validate_hostname "$value" || die "hy2-sni 必须是合法主机名。"
+            ;;
+        fingerprint)
+            value="${value,,}"
+            validate_fingerprint "$value" || die "不支持的 uTLS fingerprint。"
+            ;;
+        reality-port|hy2-port|subscription-port)
+            validate_port "$value" || die "端口必须是 1..65535 的整数。"
+            value=$((10#$value))
+            reality_port="$(jq -r '.reality.listen_port' "$STATE_FILE")"
+            hy2_port="$(jq -r '.hysteria2.listen_port' "$STATE_FILE")"
+            sub_port="$(jq -r '.subscription.port' "$STATE_FILE")"
+            case "$key" in
+                reality-port) reality_port="$value" ;;
+                hy2-port) hy2_port="$value" ;;
+                subscription-port) sub_port="$value" ;;
+            esac
+            [[ "$reality_port" != "$hy2_port" && "$reality_port" != "$sub_port" && "$hy2_port" != "$sub_port" ]] ||
+                die "Reality、Hysteria2 和订阅端口必须互不相同。"
+            ;;
+        public-ip)
+            validate_global_ipv4 "$value" || die "public-ip 必须是公网 IPv4 地址。"
+            ;;
+        default-mode)
+            value="${value,,}"
+            case "$value" in
+                rule) value="Rule" ;;
+                global) value="Global" ;;
+                direct) value="Direct" ;;
+                *) die "default-mode 必须为 Rule、Global 或 Direct。" ;;
+            esac
+            ;;
+        *)
+            die "不支持的 key。支持：target、hy2-sni、fingerprint、reality-port、hy2-port、subscription-port、public-ip、default-mode。"
+            ;;
+    esac
+    state_set_key "$key" "$value"
+    ok "已更新 state：$key。"
+    if [[ "$key" == "hy2-sni" ]]; then
+        say "Hy2 SNI 变更已标记 cert_pending；下一次发布才会生成并使用新证书。"
+    fi
+    if [[ "$no_apply" == "1" ]]; then
+        say "未发布；运行 sudo sb apply 使修改生效。"
+        return 0
+    fi
+    perform_apply 0
+}
+
+# The jq filter arguments intentionally contain literal jq variable references.
+# shellcheck disable=SC2016
+cmd_client_rotate() {
+    require_runtime
+    require_state
+    local no_apply=0
+    if [[ $# -ge 1 && "${!#}" == "--no-apply" ]]; then
+        no_apply=1
+        set -- "${@:1:$(($# - 1))}"
+    fi
+    [[ $# -eq 1 ]] || die "用法：sb client rotate <uuid|hy2-password|token|cert> [--no-apply]"
+    local kind="$1" value temporary
+    if [[ "$no_apply" != "1" ]]; then
+        require_applied
+    fi
+    case "$kind" in
+        uuid)
+            value="$("$SING_BOX_BIN" generate uuid)"
+            [[ "$value" =~ ^[0-9a-fA-F-]{36}$ ]] || die "生成 UUID 失败。"
+            state_set_credential '.reality.uuid = $value' "$value"
+            ;;
+        hy2-password)
+            value="$(openssl rand -base64 32 | tr -d '\r\n')"
+            [[ ${#value} -ge 32 ]] || die "生成 Hysteria2 密码失败。"
+            state_set_credential '.hysteria2.password = $value' "$value"
+            ;;
+        token)
+            value="$(openssl rand -hex 24)"
+            [[ "$value" =~ ^[0-9a-f]{48}$ ]] || die "生成订阅 token 失败。"
+            state_set_credential '.subscription.token = $value' "$value"
+            ;;
+        cert)
+            temporary="$(mktemp "$STATE_DIR/.state.XXXXXXXX")"
+            jq '.hysteria2.cert_pending = true' "$STATE_FILE" > "$temporary"
+            chmod 600 "$temporary"
+            validate_state_file "$temporary"
+            mv -f -- "$temporary" "$STATE_FILE"
+            ;;
+        *)
+            die "不支持的轮换类型。"
+            ;;
+    esac
+    unset value
+    ok "已更新 state 中的轮换请求：$kind。"
+    if [[ "$kind" == "cert" || "$kind" == "token" ]]; then
+        if [[ "$kind" == "cert" ]]; then
+            say "新证书只在下一次发布时生成；未发布前当前证书继续服务。"
+        else
+            say "未发布前旧 token 目录仍可访问；apply 成功后旧链接失效。"
+        fi
+    fi
+    if [[ "$no_apply" == "1" ]]; then
+        say "未发布；运行 sudo sb apply 使修改生效。"
+        return 0
+    fi
+    perform_apply 0
+}
+
+cmd_logs() {
+    [[ $# -ge 1 && $# -le 2 ]] || die "用法：sb logs <sing-box|caddy> [行数]"
+    require_runtime
+    local service_name="$1" lines="${2:-100}" unit
+    case "$service_name" in
+        sing-box) unit="sing-box.service" ;;
+        caddy) unit="caddy.service" ;;
+        *) die "日志类型必须为 sing-box 或 caddy。" ;;
+    esac
+    if [[ ! "$lines" =~ ^[0-9]{1,5}$ ]] || (( 10#$lines < 1 || 10#$lines > 10000 )); then
+        die "行数必须为 1..10000。"
+    fi
+    journalctl -u "$unit" -n "$((10#$lines))" --no-pager -o short-iso
+}
+
+DOCTOR_FAILURES=0
+doctor_pass() { ok "$*"; }
+doctor_fail() { doctor_pass_fail "$*"; }
+doctor_pass_fail() {
+    printf '[FAIL] %s\n' "$*" >&2
+    DOCTOR_FAILURES=$((DOCTOR_FAILURES + 1))
+}
+doctor_warn() { warn "$*"; }
+
+ufw_has_port() {
+    local port="$1" protocol="$2"
+    LC_ALL=C ufw status 2>/dev/null |
+        grep -Eq "(^|[[:space:]])${port}/${protocol}([[:space:]]+\(v6\))?[[:space:]]+ALLOW"
+}
+
+cmd_doctor() {
+    [[ $# -eq 0 ]] || die "用法：sb doctor"
+    require_runtime
+    DOCTOR_FAILURES=0
+    if [[ -f "$STATE_FILE" ]]; then
+        doctor_pass "state.json 存在"
+        if validate_state_file "$STATE_FILE" >/dev/null 2>&1; then doctor_pass "state.json 结构有效"; else doctor_fail "state.json 结构无效"; fi
+        if [[ "$(stat -c '%a:%u:%g' "$STATE_FILE" 2>/dev/null)" == "600:0:0" ]]; then doctor_pass "state.json 为 root:root 600"; else doctor_fail "state.json 不是 root:root 600"; fi
+    else
+        doctor_fail "缺少 /etc/sb/state.json"
+        return 1
+    fi
+    if [[ -x "$SING_BOX_BIN" ]]; then
+        local arch expected actual
+        arch="$(host_arch)"
+        actual="$(sha256sum "$SING_BOX_BIN" | awk '{print $1}')"
+        if [[ "$arch" == "amd64" ]]; then expected="$SING_BOX_AMD64_SHA256"; else expected="$SING_BOX_ARM64_SHA256"; fi
+        if [[ "$actual" == "$expected" ]]; then doctor_pass "sing-box 二进制 SHA256 正确"; else doctor_fail "sing-box 二进制 SHA256 不匹配"; fi
+    else
+        doctor_fail "缺少 /usr/local/bin/sing-box"
+    fi
+    if [[ -f "$APPLIED_STATE" ]]; then
+        if validate_state_file "$APPLIED_STATE" >/dev/null 2>&1; then doctor_pass "applied-state.json 有效"; else doctor_fail "applied-state.json 无效"; fi
+        if [[ "$(stat -c '%a:%u:%g' "$APPLIED_STATE" 2>/dev/null)" == "600:0:0" ]]; then doctor_pass "applied-state.json 权限正确"; else doctor_fail "applied-state.json 权限错误"; fi
+    else
+        doctor_fail "缺少成功发布的 applied-state.json"
+    fi
+    if [[ -f "$SERVER_CONFIG" && -x "$SING_BOX_BIN" ]] && "$SING_BOX_BIN" check -c "$SERVER_CONFIG" >/dev/null 2>&1; then
+        doctor_pass "服务端配置通过 sing-box check"
+    else
+        doctor_fail "服务端配置无法通过 sing-box check"
+    fi
+    if [[ -f "$CADDYFILE" ]] && caddy validate --config "$CADDYFILE" --adapter caddyfile >/dev/null 2>&1; then
+        doctor_pass "Caddyfile 校验通过"
+    else
+        doctor_fail "Caddyfile 校验失败"
+    fi
+    if systemctl is-active --quiet sing-box.service; then doctor_pass "sing-box.service active"; else doctor_fail "sing-box.service 非 active"; fi
+    if systemctl is-active --quiet caddy.service; then doctor_pass "caddy.service active"; else doctor_fail "caddy.service 非 active"; fi
+
+    local tmp cert_meta
+    tmp="$(make_tmp)"
+    if [[ -f "$APPLIED_STATE" ]]; then
+        if check_subscriptions_http "$APPLIED_STATE"; then doctor_pass "三条已发布订阅经本地 HTTP 返回 200"; else doctor_fail "已发布订阅的本地 HTTP 检查失败"; fi
+        cp -- "$APPLIED_STATE" "$tmp/state.json"
+        if render_state "$tmp/state.json" "$tmp/render" >/dev/null 2>&1; then
+            if cmp -s -- "$tmp/render/config.json" "$SERVER_CONFIG" &&
+                [[ -f "$CADDYFILE" ]] && cmp -s -- "$tmp/render/Caddyfile" "$CADDYFILE"; then
+                doctor_pass "已发布服务端配置与 applied-state 渲染结果一致"
+            else
+                doctor_fail "服务端配置/Caddyfile 与 applied-state 渲染结果不一致"
+            fi
+        else
+            doctor_fail "无法从 applied-state 渲染配置"
+        fi
+    fi
+    if cmp -s -- "$STATE_FILE" "$APPLIED_STATE" 2>/dev/null; then
+        doctor_pass "state 与 applied-state 一致"
+    else
+        doctor_warn "state 与 applied-state 不同；存在待发布修改"
+    fi
+    if [[ -s "$HY2_CERT" && -s "$HY2_KEY" ]]; then
+        cert_meta="$tmp/cert-meta.json"
+        if certificate_metadata "$HY2_CERT" "$cert_meta" >/dev/null 2>&1; then
+            if [[ "$(jq -r '.hysteria2.cert_pending' "$STATE_FILE")" == "true" ]]; then
+                doctor_warn "Hysteria2 证书待轮换"
+            elif jq -e --slurpfile meta "$cert_meta" \
+                '.hysteria2.cert_sha256 == $meta[0].cert_sha256 and .hysteria2.cert_public_key_sha256 == $meta[0].cert_public_key_sha256' \
+                "$STATE_FILE" >/dev/null; then
+                doctor_pass "Hysteria2 证书与 state 固定值一致"
+            else
+                doctor_fail "Hysteria2 证书与 state 固定值不一致"
+            fi
+        else
+            doctor_fail "无法读取 Hysteria2 证书"
+        fi
+        if [[ "$(stat -c '%a:%u:%g' "$HY2_CERT" 2>/dev/null)" == "600:0:0" &&
+            "$(stat -c '%a:%u:%g' "$HY2_KEY" 2>/dev/null)" == "600:0:0" ]]; then
+            doctor_pass "Hysteria2 证书与私钥权限正确"
+        else
+            doctor_fail "Hysteria2 证书或私钥权限错误"
+        fi
+    else
+        doctor_fail "缺少 Hysteria2 证书或私钥"
+    fi
+
+    local value
+    value="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)"
+    if [[ "$value" == "bbr" ]]; then doctor_pass "BBR 已启用"; else doctor_fail "BBR 未启用"; fi
+    value="$(sysctl -n net.core.default_qdisc 2>/dev/null || true)"
+    if [[ "$value" == "fq" ]]; then doctor_pass "default_qdisc=fq"; else doctor_fail "default_qdisc 不是 fq"; fi
+    if [[ "$(sysctl -n net.ipv6.conf.all.disable_ipv6 2>/dev/null || true)" == "1" &&
+        "$(sysctl -n net.ipv6.conf.default.disable_ipv6 2>/dev/null || true)" == "1" &&
+        "$(sysctl -n net.ipv6.conf.lo.disable_ipv6 2>/dev/null || true)" == "1" ]]; then
+        doctor_pass "IPv6 已在 all/default/lo 禁用"
+    else
+        doctor_fail "IPv6 禁用参数不完整"
+    fi
+    if LC_ALL=C ufw status 2>/dev/null | grep -q 'Status: active'; then doctor_pass "UFW active"; else doctor_fail "UFW 非 active"; fi
+    local reality_port hy2_port subscription_port live_state_file
+    if [[ -f "$APPLIED_STATE" ]]; then
+        live_state_file="$APPLIED_STATE"
+    else
+        live_state_file="$STATE_FILE"
+    fi
+    reality_port="$(jq -r '.reality.listen_port' "$live_state_file")"
+    hy2_port="$(jq -r '.hysteria2.listen_port' "$live_state_file")"
+    subscription_port="$(jq -r '.subscription.port' "$live_state_file")"
+    if ufw_has_port "$reality_port" tcp; then doctor_pass "UFW 已允许 Reality TCP ${reality_port}"; else doctor_warn "未在 UFW 列表中确认 Reality TCP ${reality_port}；可能由既有宽规则覆盖"; fi
+    if ufw_has_port "$hy2_port" udp; then doctor_pass "UFW 已允许 Hysteria2 UDP ${hy2_port}"; else doctor_warn "未在 UFW 列表中确认 Hysteria2 UDP ${hy2_port}；可能由既有宽规则覆盖"; fi
+    if ufw_has_port "$subscription_port" tcp; then doctor_pass "UFW 已允许订阅 TCP ${subscription_port}"; else doctor_warn "未在 UFW 列表中确认订阅 TCP ${subscription_port}；可能由既有宽规则覆盖"; fi
+    if ss -H -ltn "sport = :${reality_port}" | grep -q .; then doctor_pass "Reality TCP 端口正在监听"; else doctor_fail "Reality TCP 端口未监听"; fi
+    if ss -H -lun "sport = :${hy2_port}" | grep -q .; then doctor_pass "Hysteria2 UDP 端口正在监听"; else doctor_fail "Hysteria2 UDP 端口未监听"; fi
+    if ss -H -ltn "sport = :${subscription_port}" | grep -q .; then doctor_pass "订阅 HTTP 端口正在监听"; else doctor_fail "订阅 HTTP 端口未监听"; fi
+    if target_supports_reality "$(jq -r '.reality.target' "$live_state_file")"; then
+        doctor_pass "Reality 目标站支持 TLS 1.3 + ALPN h2"
+    else
+        doctor_fail "Reality 目标站当前未通过 TLS 1.3 + ALPN h2 测试"
+    fi
+    if (( DOCTOR_FAILURES > 0 )); then
+        say "诊断完成：${DOCTOR_FAILURES} 项失败。"
+        return 1
+    fi
+    say "诊断完成：未发现失败项。"
+}
+
+cmd_version() {
+    say "sb ${SB_VERSION}"
+    say "目标 sing-box ${SING_BOX_VERSION}"
+}
+
+cmd_help() {
+    cat <<'EOF'
+SB - Ubuntu 24.04 单机 sing-box 一键部署工具
+
+用法：
+  sb                               打开 8 项管理菜单
+  sudo bash sb.sh install          首次安装；也可安全重跑以恢复未完成安装
+  sb apply                         校验、快照、发布并验证当前 state
+  sb rollback [快照]               恢复指定快照；省略名称时使用最新快照
+  sb rollback --list               列出最近快照
+  sb status                        查看服务、端口和待发布状态
+  sb links                         显示三条含 token 的订阅链接
+  sb target test [host]            测试一个或全部 Reality 目标站
+  sb creds                         明确显示 UUID、密码、token、私钥
+  sb logs <sing-box|caddy> [行数]  查看 systemd 日志
+  sb doctor                        检查二进制、配置、权限、服务、端口和 HTTP
+  sb client show                   显示不含秘密的客户端参数
+  sb client set <key> <value> [--no-apply]
+  sb client rotate <uuid|hy2-password|token|cert> [--no-apply]
+  sb help                          显示本帮助
+  sb version                       显示版本
+
+client set 支持：
+  target  hy2-sni  fingerprint  reality-port  hy2-port
+  subscription-port  public-ip  default-mode
+
+说明：
+  client set/rotate 默认修改后立即 apply；--no-apply 只改 state。
+  修改 target 会先测试 TLS 1.3 + ALPN h2；SB_FORCE=1 可跳过该测试。
+  修改 hy2-sni 或 rotate cert 只标记 cert_pending；下一次发布才生成证书。
+  发布前自动快照，失败自动回滚；成功快照最多保留 10 个。
+  配置生成验证入口：bash sb.sh __render <state.json> <outdir>
+EOF
+}
+
+menu_publish() {
+    local choice snapshot
+    while true; do
+        say ""
+        say "发布与回滚"
+        say "  1) 立即 apply 并发布"
+        say "  2) 列出快照"
+        say "  3) 回滚到指定快照"
+        say "  0) 返回"
+        read -r -p "选择: " choice || return 0
+        case "$choice" in
+            1) perform_apply 0 || true ;;
+            2) cmd_rollback_list || true ;;
+            3)
+                read -r -p "快照名称: " snapshot || return 0
+                if [[ -n "$snapshot" ]]; then cmd_rollback "$snapshot" || true; fi
+                ;;
+            0) return 0 ;;
+            *) warn "无效选择。" ;;
+        esac
+    done
+}
+
+menu_credentials() {
+    local choice kind confirm
+    while true; do
+        say ""
+        say "凭据与安全"
+        say "  1) 查看凭据（会在当前终端明文显示）"
+        say "  2) 轮换 UUID"
+        say "  3) 轮换 Hysteria2 密码"
+        say "  4) 轮换订阅 token"
+        say "  5) 轮换 Hysteria2 证书"
+        say "  0) 返回"
+        read -r -p "选择: " choice || return 0
+        case "$choice" in
+            1) cmd_creds || true ;;
+            2|3|4|5)
+                case "$choice" in
+                    2) kind="uuid" ;;
+                    3) kind="hy2-password" ;;
+                    4) kind="token" ;;
+                    5) kind="cert" ;;
+                esac
+                read -r -p "将修改 state 并立即发布；继续？[y/N] " confirm || return 0
+                if [[ "${confirm,,}" == "y" || "${confirm,,}" == "yes" ]]; then
+                    cmd_client_rotate "$kind" || true
+                fi
+                ;;
+            0) return 0 ;;
+            *) warn "无效选择。" ;;
+        esac
+    done
+}
+
+menu_logs() {
+    local service lines
+    read -r -p "服务 [sing-box/caddy]: " service || return 0
+    read -r -p "行数 [100]: " lines || return 0
+    if [[ -z "$lines" ]]; then lines="100"; fi
+    cmd_logs "$service" "$lines" || true
+}
+
+show_menu() {
+    require_runtime
+    require_state
+    local choice
+    while true; do
+        say ""
+        say "SB 管理菜单"
+        say "  1) 状态"
+        say "  2) 服务端配置（凭据已隐藏）"
+        say "  3) 三条订阅链接"
+        say "  4) 发布与回滚"
+        say "  5) 目标站测试"
+        say "  6) 凭据与安全"
+        say "  7) 日志与诊断"
+        say "  8) 帮助"
+        say "  0) 退出"
+        read -r -p "选择: " choice || return 0
+        case "$choice" in
+            1) cmd_status || true ;;
+            2) server_config_redacted || true ;;
+            3) cmd_links || true ;;
+            4) menu_publish ;;
+            5) cmd_target_test || true ;;
+            6) menu_credentials ;;
+            7)
+                say "  1) sing-box 日志"
+                say "  2) Caddy 日志"
+                say "  3) doctor 诊断"
+                local diagnostic service_name log_lines
+                read -r -p "选择: " diagnostic || continue
+                case "$diagnostic" in
+                    1|2)
+                        if [[ "$diagnostic" == "1" ]]; then service_name="sing-box"; else service_name="caddy"; fi
+                        read -r -p "行数 [100]: " log_lines || continue
+                        [[ -n "$log_lines" ]] || log_lines="100"
+                        cmd_logs "$service_name" "$log_lines" || true
+                        ;;
+                    3) cmd_doctor || true ;;
+                esac
+                ;;
+            8) cmd_help ;;
+            0) return 0 ;;
+            *) warn "无效选择。" ;;
+        esac
+    done
+}
+
+main() {
+    local command="${1:-}"
+    [[ $# -gt 0 ]] && shift
+    case "$command" in
+        "")
+            if [[ -t 0 && -t 1 ]]; then
+                show_menu
+            else
+                cmd_help
+            fi
+            ;;
+        install) cmd_install "$@" ;;
+        apply) cmd_apply "$@" ;;
+        rollback) cmd_rollback "$@" ;;
+        status) cmd_status "$@" ;;
+        links) cmd_links "$@" ;;
+        target)
+            [[ "${1:-}" == "test" ]] || die "用法：sb target test [host]"
+            shift
+            cmd_target_test "$@"
+            ;;
+        creds) cmd_creds "$@" ;;
+        logs) cmd_logs "$@" ;;
+        doctor) cmd_doctor "$@" ;;
+        client)
+            local action="${1:-}"
+            [[ $# -gt 0 ]] && shift
+            case "$action" in
+                show) cmd_client_show "$@" ;;
+                set) cmd_client_set "$@" ;;
+                rotate) cmd_client_rotate "$@" ;;
+                *) die "用法：sb client <show|set|rotate> ..." ;;
+            esac
+            ;;
+        help) cmd_help ;;
+        version) cmd_version ;;
+        __render)
+            [[ $# -eq 2 ]] || die "用法：bash sb.sh __render <state.json> <outdir>"
+            validate_state_file "$1"
+            render_state "$1" "$2"
+            ok "渲染完成：$2"
+            ;;
+        *)
+            die "未知命令：$command。运行 sb help 查看用法。"
+            ;;
+    esac
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi
