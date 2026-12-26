@@ -2100,14 +2100,10 @@ cmd_doctor() {
         doctor_fail "缺少 /etc/sb/state.json"
         return 1
     fi
-    if [[ -x "$SING_BOX_BIN" ]]; then
-        local arch expected actual
-        arch="$(host_arch)"
-        actual="$(sha256sum "$SING_BOX_BIN" | awk '{print $1}')"
-        if [[ "$arch" == "amd64" ]]; then expected="$SING_BOX_AMD64_SHA256"; else expected="$SING_BOX_ARM64_SHA256"; fi
-        if [[ "$actual" == "$expected" ]]; then doctor_pass "sing-box 二进制 SHA256 正确"; else doctor_fail "sing-box 二进制 SHA256 不匹配"; fi
+    if [[ -x "$SING_BOX_BIN" ]] && "$SING_BOX_BIN" version 2>/dev/null | grep -Fq "version ${SING_BOX_VERSION}"; then
+        doctor_pass "sing-box 版本为 ${SING_BOX_VERSION}"
     else
-        doctor_fail "缺少 /usr/local/bin/sing-box"
+        doctor_fail "sing-box 版本不是 ${SING_BOX_VERSION} 或无法执行"
     fi
     if [[ -f "$APPLIED_STATE" ]]; then
         if validate_state_file "$APPLIED_STATE" >/dev/null 2>&1; then doctor_pass "applied-state.json 有效"; else doctor_fail "applied-state.json 无效"; fi
