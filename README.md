@@ -1,8 +1,94 @@
 # SB：Ubuntu 24.04 单机 sing-box 一键部署
 
+仓库：[Chaobin8/my-singbox-setup](https://github.com/Chaobin8/my-singbox-setup)
+
 `sb.sh` 面向一台只有公网 IPv4 的 Ubuntu 24.04 LTS VPS（root + systemd）。它部署 sing-box 1.14.11 服务端，同时生成 sing-box、FlClash 和 Shadowrocket 三类客户端配置，由 Caddy 在指定 HTTP 端口提供订阅。
 
-项目不购买域名，不使用公开管理面板，不修改 SSH 配置，不操作云安全组。`sb.sh` 会安装为 `/usr/local/bin/sb`。
+项目不购买域名，不使用公开管理面板，不修改 SSH 配置，不操作云防火墙。`sb.sh` 会安装为 `/usr/local/bin/sb`。
+
+## 一键部署
+
+先在 Lightsail（或云防火墙）放行：
+
+| 协议 | 端口 | 用途 |
+|---|---:|---|
+| TCP | 22 | SSH |
+| TCP | 443 | VLESS + REALITY |
+| UDP | 8443 | Hysteria2 |
+| TCP | 18080 | HTTP 订阅 |
+
+公网 IPv4 请先附加并绑定静态 IP。停机再开机后，未绑定的公网 IPv4 会变，客户端全部失效。
+
+在 VPS 上执行：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Chaobin8/my-singbox-setup/main/sb.sh -o /tmp/sb.sh
+sudo SB_PUBLIC_IP=你的静态IPv4 bash /tmp/sb.sh install
+```
+
+不要用 `curl | bash`。脚本用 `$0` 安装自身，管道执行时拿不到脚本路径。
+
+装完后：
+
+```bash
+sudo sb links
+sudo sb doctor
+```
+
+`sb links` 会打印三条带 token 的订阅地址。不要发到聊天群或工单。
+
+## 常用指令
+
+安装后命令是 `sb`，改系统状态的操作需要 root。
+
+```bash
+# 看状态、订阅、诊断
+sudo sb status
+sudo sb links
+sudo sb doctor
+sudo sb client show
+
+# 看凭据（会打出 UUID、密码、私钥，不要截图外发）
+sudo sb creds
+
+# 改参数后会立即发布；加 --no-apply 只改状态
+sudo sb client set public-ip 你的静态IPv4
+sudo sb client set reality-port 443
+sudo sb client set hy2-port 8443
+sudo sb client set subscription-port 18080
+sudo sb client set target www.apple.com
+sudo sb client set hy2-sni www.apple.com
+sudo sb client set fingerprint chrome
+sudo sb client set default-mode Rule
+
+# 轮换凭据
+sudo sb client rotate uuid
+sudo sb client rotate hy2-password
+sudo sb client rotate token
+sudo sb client rotate cert
+
+# 目标站、日志、发布、回滚
+sudo sb target test
+sudo sb target test www.microsoft.com
+sudo sb logs sing-box 200
+sudo sb logs caddy 100
+sudo sb apply
+sudo sb rollback --list
+sudo sb rollback
+
+# 菜单和帮助
+sudo sb
+sb help
+sb version
+```
+
+打开管理菜单：
+
+```bash
+sudo sb
+```
+
+菜单 8 项：状态、服务端配置、订阅链接、发布与回滚、目标站测试、凭据与安全、日志与诊断、帮助。
 
 ## 项目功能与边界
 
@@ -53,9 +139,9 @@
 
 未设置 `SB_TARGET` 时，安装依次测试 `www.microsoft.com`、`www.apple.com`、`www.amazon.com`、`www.cloudflare.com`、`dl.google.com`、`www.bing.com`，选择第一个实际支持 TLS 1.3 且协商出 ALPN h2 的站点。
 
-## AWS 安全组端口
+## 防火墙端口
 
-在能访问 VPS 前，AWS 安全组至少应放行以下入站规则。最终端口以 `sb links` 和 `sb client show` 为准。
+Lightsail 防火墙、EC2 安全组都要单独放行。脚本只改本机 UFW，不会改云防火墙。最终端口以 `sb links` 和 `sb client show` 为准。
 
 | 协议 | 默认端口 | 来源建议 | 用途 |
 |---|---:|---|---|
@@ -66,13 +152,15 @@
 
 脚本还会允许当前 `SSH_CONNECTION` 中的服务器端口。AWS 安全组必须另行放行：UFW 和 AWS 安全组是两道独立过滤，脚本不能替你修改安全组。
 
-## 一键安装
+## 手动安装
 
-把 `sb.sh` 上传到一台**一次性、非生产** Ubuntu 24.04 VPS，在该文件所在目录执行：
+也可以先把 `sb.sh` 上传到 VPS，在该文件所在目录执行：
 
 ```bash
-sudo bash sb.sh install
+sudo SB_PUBLIC_IP=你的静态IPv4 bash sb.sh install
 ```
+
+未设置 `SB_PUBLIC_IP` 时，脚本会依次尝试 AWS IMDSv2 和公网 IPv4 查询服务。Lightsail 建议始终显式传入静态 IPv4。
 
 不要在普通 Windows 或 macOS 主系统上运行安装命令。完整安装会安装 apt 包、改时区、改 sysctl、写 UFW 规则、安装 systemd 服务并启动监听端口。
 
@@ -166,31 +254,14 @@ sudo sb links
 
 这份订阅不包含 Hysteria2，也不附带自定义 `.conf`、自定义规则或自定义 DNS。小火箭的全局路由请选择“配置”；Hysteria2 不在小火箭订阅里，如需 Hysteria2 请使用 SFA/SFW 或 FlClash。
 
-## 常用命令
+## 命令说明
 
-以下系统查询和变更命令需要 root：
+完整指令集在页首「常用指令」。这里只补行为：
 
-```bash
-sudo sb status
-sudo sb links
-sudo sb creds
-sudo sb target test
-sudo sb target test www.microsoft.com
-sudo sb logs sing-box 200
-sudo sb logs caddy 100
-sudo sb doctor
-sudo sb client show
-sudo sb apply
-sudo sb rollback --list
-sudo sb rollback
-sudo sb rollback 20261226T120000Z-a1b2c3
-sb help
-sb version
-```
-
-`sb target test [host]` 可用非 root 用户执行，只做 DNS/TCP/TLS 探测并输出结果。
-
-`sb status` 显示服务状态、端口、是否存在待发布修改以及快照数量，不显示 token 或密码。
+- `sb target test [host]` 可用非 root 执行，只做 DNS/TCP/TLS 探测。
+- `sb status` 显示服务、端口、待发布修改和快照数量，不显示 token 或密码。
+- `sb client set` / `sb client rotate` 默认改完立即 `apply`。加 `--no-apply` 只写 `state.json`。
+- 指定快照回滚：`sudo sb rollback 20261226T120000Z-a1b2c3`。
 
 ## 客户端参数修改
 
