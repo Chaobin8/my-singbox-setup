@@ -25,8 +25,11 @@
 - sing-box 固定为官方 SagerNet 1.14.11 发布包，amd64 与 arm64 均校验 SHA256。
 - Caddy、jq、Python、PyYAML、UFW 等来自 Ubuntu 24.04 软件源。
 - 规则集来自 SagerNet 官方仓库：
-  - `https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs`
-  - `https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs`
+  - `geoip-cn`
+  - `geosite-cn`、`geosite-google`、`geosite-google-play`、`geosite-tencent`
+  - `geosite-openai`、`geosite-anthropic`、`geosite-google-gemini`
+  - `geosite-youtube`、`geosite-netflix`、`geosite-telegram`
+  - 具体 URL 见脚本生成的 `sing-box.json`。
 
 本工具不部署服务端 TUN、公共 API、Clash API 对外监听、广告拦截、fake-IP、CDN、WebSocket、mux 或 HTTP 伪装。Hysteria2 使用 sing-box 生成的 RSA/ECDSA 自签证书，不使用 Ed25519 证书。
 
@@ -131,21 +134,26 @@ sudo sb links
 
 - VLESS + REALITY + Vision，使用 XUDP 和目标站指定的 SNI。
 - Hysteria2，使用公网 IP、默认 `www.apple.com` SNI 和 `certificate_public_key_sha256` 固定值。
-- 名为 `proxy` 的选择器，顺序是 `reality`、`hysteria2`，默认 `reality`。
+- `auto` 为 URL-test 自动测速组，在 `reality`、`hysteria2` 之间测试。
+- 名为 `proxy` 的选择器，顺序是 `reality`、`hysteria2`、`auto`，默认 `reality`。
+- `ai`、`youtube`、`netflix`、`telegram` 服务选择器；每个服务默认选择 `auto`。
 - 含 IPv4、IPv6 地址的 TUN，MTU 1400、`auto_route: true`，不设置 `strict_route`。
-- 本地 DNS 与经代理访问的 `1.1.1.1` DoH。
+- 本地 DNS 与经代理访问的 `1.1.1.1` DoH；拒绝 AAAA，不启用 fake-IP。
+- 路由优先处理 AI、YouTube、Netflix、Telegram、Google（含 Google Play）和 Tencent 规则，再接国内域名、国内 IP 与最终代理。
 
 默认使用 `Rule`。导入后 SFA/SFW 的模式卡片应包含 `Rule`、`Global`、`Direct`，默认卡片为 `Rule`：
 
-- `Rule`：私网和国内规则直连，其余走 `proxy`。
+- `Rule`：先按服务组和 Google/Tencent 等显式规则匹配，CN 域名/CN IP 直连，其余走 `proxy`。
 - `Global`：路由到 `proxy`。
 - `Direct`：直连。
+
+> 这份订阅仍然按“每条连接的域名/IP”分流。要固定某个 App 是否走 VPN，请使用 SFA 的 Per-App Proxy；它是 SFA 客户端层的应用开关，不是本订阅的一部分。Play 商店版 SFA 的 Per-App Proxy 可能要求 Shizuku 或 Root。
 
 配置中有本地 `clash_api.default_mode`，但没有 `external_controller`，不会监听公开 API。客户端自身的本地 Clash API 可通过 `GET /configs` 查看 `mode` 和 `mode-list`。
 
 ### FlClash：`mihomo.yaml`
 
-在 FlClash 中新建远程订阅或导入本地 YAML。配置文件包含 `SB-Reality`、`SB-Hysteria2` 和名为 `Proxy` 的手动选择组，默认规则最后一条是 `MATCH,Proxy`。
+在 FlClash 中新建远程订阅或导入本地 YAML。配置文件包含 `SB-Reality`、`SB-Hysteria2`、`Proxy` 手动选择组、`Auto` URL-test 组以及 `AI`、`YouTube`、`Netflix`、`Telegram` 服务组；默认规则最后一条是 `MATCH,Proxy`。
 
 默认 `mode: rule`，App 中可以手动切换代理组内的节点或切换模式。`mihomo.yaml` 明确不写 `dns`，也不写 `tun`；DNS 和 TUN 由 FlClash App 自身管理。
 
@@ -362,5 +370,7 @@ sudo sb rollback 20261226T120000Z-a1b2c3
 - Caddy 2.6.2 校验 Caddyfile；隔离运行后确认订阅文件返回 200、四个规定响应头和根目录 404。
 - 用官方 1.14.11 的隔离测试配置（移除主机的 TUN 入站和远程规则集，仅在回环地址临时开启 API）检查 Clash API：默认 `mode` 为 `Rule`，`mode-list` 为 `Rule`、`Global`、`Direct`。
 - 用官方 1.14.11 实际生成 Hysteria2 密钥/证书并交叉复核两种证书固定值。
+- 保守增强分流：11 个 rule_set、AI/YouTube/Netflix/Telegram 服务组和 URL-test 组通过 `sing-box check`；9 个新增 SagerNet rule-set URL 在线访问返回 200。
+- 保守增强分流仍不启用 fake-IP、不解封广告；SFA 的 Per-App Proxy 应用层开关需在客户端设置。
 
 没有执行完整 Ubuntu 安装和真机客户端测试；相关信息以上述限制为准。
