@@ -2,6 +2,24 @@
 
 适用于一台只运行本项目的专用 Ubuntu 24.04 VPS。部署 VLESS + REALITY、Hysteria2、Caddy 订阅与规则集，并生成 SFA/SFW、FlClash、Shadowrocket 订阅。
 
+仓库：<https://github.com/Chaobin8/my-singbox-setup>
+
+## 一键安装 / 生成
+
+首次安装并生成配置、订阅和规则集：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Chaobin8/my-singbox-setup/main/sb.sh -o /tmp/sb.sh && sudo bash /tmp/sb.sh install
+```
+
+安装完成后，`sudo sb links` 会显示三条带 token 的订阅地址。订阅地址由服务器 IP、端口和 token 动态生成，不能在 README 里写死。
+
+GitHub raw 打不开时，把上面命令里的脚本地址换成：
+
+```text
+https://testingcf.jsdelivr.net/gh/Chaobin8/my-singbox-setup@main/sb.sh
+```
+
 ## 端口
 
 | 端口 | 协议 | 用途 |
@@ -17,9 +35,8 @@
 
 | 用途 | 命令 |
 |---|---|
-| 一键安装并生成 | `sudo bash sb.sh install` |
-| 重新生成并发布 | `sudo sb apply` |
-| 查看订阅链接 | `sudo sb links` |
+| 重新生成配置和订阅 | `sudo sb apply` |
+| 查看订阅地址 | `sudo sb links` |
 | 一键卸载 | `sudo sb uninstall` |
 | 卸载不二次确认 | `sudo sb uninstall --yes` |
 | 查看状态 | `sudo sb status` |
@@ -43,7 +60,23 @@ SFA 和 FlClash 都没有广告过滤，也没有 AI/YouTube/Netflix/Telegram �
 
 ## 一键卸载
 
-`sudo sb uninstall` 会二次确认；`sudo sb uninstall --yes` 直接执行。
+已经安装过时：
+
+```bash
+sudo sb uninstall
+```
+
+不需要二次确认：
+
+```bash
+sudo sb uninstall --yes
+```
+
+如果 `/usr/local/bin/sb` 还是旧版，可以直接从仓库运行新版卸载：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Chaobin8/my-singbox-setup/main/sb.sh -o /tmp/sb.sh && sudo bash /tmp/sb.sh uninstall
+```
 
 会删除本项目生成的服务、配置、订阅、规则集和脚本；如果安装前备份了原始 Caddyfile 或 `/etc/sing-box`，会恢复原配置。
 
