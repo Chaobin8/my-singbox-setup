@@ -57,9 +57,11 @@ https://testingcf.jsdelivr.net/gh/Chaobin8/my-singbox-setup@main/sb.sh
 - FlClash：`mihomo.yaml`
 - Shadowrocket：`shadowrocket.txt`
 
-SFA 使用 2 个 MetaCubeX 规则集（`geosite-cn`、`geoip-cn`），显式处理 Google/Telegram，启用 fake-IP、DNS 分流和 QUIC 拒绝。
+SFA 使用 2 个 MetaCubeX 规则集（`geosite-cn`、`geoip-cn`），显式处理 Google/Telegram，启用 fake-IP、DNS 分流和 QUIC 拒绝。`✈️ Proxy` 默认选择 `hysteria2`，`reality` 和 `✈️ 自动选择` 仍可手动切换。
 
-FlClash 只保留 `Proxy`、`Auto` 两组，规则按同一模式精简；它的 DNS 和 TUN 由 FlClash App 管理。
+FlClash 只保留 `Proxy`、`Auto` 两组，规则按同一模式精简；它的 DNS 和 TUN 由 FlClash App 管理。`Proxy` 默认选择 `SB-Hysteria2`。
+
+自动选择按延迟选择节点，可能选到 Reality，不建议用于大文件下载。如果客户端之前缓存过 Auto/Reality 选择，更新后先手动点一次 Hysteria2，或清除订阅缓存。
 
 SFA 和 FlClash 都没有广告过滤，也没有 AI/YouTube/Netflix/Telegram 分组。固定某个 App 是否走 VPN，仍用 SFA 的 Per-App Proxy。
 

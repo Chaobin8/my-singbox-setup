@@ -8,7 +8,7 @@
 set -Eeuo pipefail
 umask 077
 
-readonly SB_VERSION="1.1.0"
+readonly SB_VERSION="1.1.2"
 readonly SB_SCRIPT_UPDATE_URL_DEFAULT="https://raw.githubusercontent.com/Chaobin8/my-singbox-setup/main/sb.sh"
 readonly SB_SCRIPT_UPDATE_FALLBACK_DEFAULT="https://testingcf.jsdelivr.net/gh/Chaobin8/my-singbox-setup@main/sb.sh"
 readonly SING_BOX_VERSION="1.14.11"
@@ -655,6 +655,7 @@ client = {
             "address": "172.19.0.1/30",
             "auto_route": True,
             "strict_route": True,
+            "mtu": 1360,
             "platform": {
                 "http_proxy": {
                     "enabled": True,
@@ -709,11 +710,13 @@ client = {
             "outbounds": ["reality", "hysteria2"],
             "url": "http://www.gstatic.com/generate_204",
             "interval": "5m0s",
-            "tolerance": 50,
+            "tolerance": 100,
+            "interrupt_exist_connections": False,
         },
         {
             "type": "selector",
             "tag": "✈️ Proxy",
+            "default": "hysteria2",
             "outbounds": ["♻️ 自动选择", "reality", "hysteria2"],
         },
         {"type": "direct", "tag": "🎯 direct"},
@@ -838,14 +841,14 @@ mihomo = {
         {
             "name": "Proxy",
             "type": "select",
-            "proxies": ["Auto", "SB-Reality", "SB-Hysteria2"],
+            "proxies": ["SB-Hysteria2", "Auto", "SB-Reality"],
         },
         {
             "name": "Auto",
             "type": "url-test",
             "url": "http://www.gstatic.com/generate_204",
             "interval": 300,
-            "tolerance": 50,
+            "tolerance": 100,
             "proxies": ["SB-Reality", "SB-Hysteria2"],
         },
     ],
@@ -943,13 +946,17 @@ inbound_types = [item["type"] for item in client["inbounds"]]
 assert inbound_types == ["tun", "mixed"]
 tun = client["inbounds"][0]
 assert tun["address"] == "172.19.0.1/30" and tun["auto_route"] is True and tun["strict_route"] is True
+assert tun["mtu"] == 1360
 assert "platform" in tun and tun["platform"]["http_proxy"]["enabled"] is True
 assert [item["tag"] for item in client["outbounds"]] == [
     "reality", "hysteria2", "♻️ 自动选择", "✈️ Proxy", "🎯 direct",
 ]
 assert client["outbounds"][2]["type"] == "urltest"
 assert client["outbounds"][2]["outbounds"] == ["reality", "hysteria2"]
+assert client["outbounds"][2]["tolerance"] == 100
+assert client["outbounds"][2]["interrupt_exist_connections"] is False
 assert client["outbounds"][3]["type"] == "selector"
+assert client["outbounds"][3]["default"] == "hysteria2"
 assert client["outbounds"][3]["outbounds"] == ["♻️ 自动选择", "reality", "hysteria2"]
 assert client["route"]["final"] == "✈️ Proxy"
 assert client["experimental"]["clash_api"]["external_controller"] == "127.0.0.1:9090"
@@ -980,8 +987,9 @@ assert "dns" not in mihomo and "tun" not in mihomo
 assert len(mihomo["proxies"]) == 2
 assert mihomo["proxies"][1]["fingerprint"] == state["hysteria2"]["cert_sha256"]
 assert [item["name"] for item in mihomo["proxy-groups"]] == ["Proxy", "Auto"]
-assert mihomo["proxy-groups"][0]["proxies"] == ["Auto", "SB-Reality", "SB-Hysteria2"]
+assert mihomo["proxy-groups"][0]["proxies"] == ["SB-Hysteria2", "Auto", "SB-Reality"]
 assert mihomo["proxy-groups"][1]["type"] == "url-test"
+assert mihomo["proxy-groups"][1]["tolerance"] == 100
 assert mihomo["proxy-groups"][1]["proxies"] == ["SB-Reality", "SB-Hysteria2"]
 mihomo_rule_set = mihomo["rules"]
 assert "GEOSITE,google,Proxy" not in mihomo_rule_set
