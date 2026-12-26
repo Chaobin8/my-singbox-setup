@@ -34,6 +34,8 @@ readonly TARGET_CANDIDATES=(www.microsoft.com www.apple.com www.amazon.com www.c
 RULE_SET_TAGS=(
     geosite-category-ads-all
     geosite-cn
+    geosite-google
+    geosite-tencent
     geoip-cn
     geosite-openai
     geosite-anthropic
@@ -714,7 +716,6 @@ client = {
             {"clash_mode": "Global", "outbound": "✈️ Proxy"},
             {"protocol": "dns", "action": "hijack-dns"},
             {"rule_set": "geosite-category-ads-all", "action": "reject"},
-            {"rule_set": ["geosite-cn", "geoip-cn"], "outbound": "🎯 direct"},
             {"ip_is_private": True, "outbound": "🎯 direct"},
             {
                 "type": "logical",
@@ -733,6 +734,9 @@ client = {
             },
             {"rule_set": ["geosite-youtube", "geosite-netflix"], "outbound": "▶️ YouTube"},
             {"rule_set": "geosite-telegram", "outbound": "📱 Telegram"},
+            {"rule_set": "geosite-google", "outbound": "✈️ Proxy"},
+            {"rule_set": "geosite-tencent", "outbound": "🎯 direct"},
+            {"rule_set": ["geosite-cn", "geoip-cn"], "outbound": "🎯 direct"},
             {"rule_set": "geosite-geolocation-!cn", "outbound": "♻️ 自动选择"},
         ],
         "rule_set": [
@@ -746,6 +750,18 @@ client = {
                 "type": "remote",
                 "tag": "geosite-cn",
                 "url": "https://testingcf.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-cn.srs",
+                "update_interval": "24h0m0s",
+            },
+            {
+                "type": "remote",
+                "tag": "geosite-google",
+                "url": "https://testingcf.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-google.srs",
+                "update_interval": "24h0m0s",
+            },
+            {
+                "type": "remote",
+                "tag": "geosite-tencent",
+                "url": "https://testingcf.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-tencent.srs",
                 "update_interval": "24h0m0s",
             },
             {
@@ -1022,7 +1038,7 @@ assert any(item.get("tag") == "fakeip" for item in client["dns"]["servers"])
 assert any(rule.get("rule_set") == "geosite-category-ads-all" and rule.get("action") == "reject" for rule in client["route"]["rules"])
 assert client["route"]["default_http_client"] == "http-client-direct"
 assert client["http_clients"] == [{"tag": "http-client-direct"}]
-assert len(client["route"]["rule_set"]) == 10
+assert len(client["route"]["rule_set"]) == 12
 rules_base = f"http://{state['public_ip']}:{state['subscription']['port']}/rules/"
 for rule_set_entry in client["route"]["rule_set"]:
     assert rule_set_entry["url"] == rules_base + rule_set_entry["tag"] + ".srs"

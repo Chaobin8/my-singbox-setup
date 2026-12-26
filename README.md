@@ -1,94 +1,8 @@
 # SB：Ubuntu 24.04 单机 sing-box 一键部署
 
-仓库：[Chaobin8/my-singbox-setup](https://github.com/Chaobin8/my-singbox-setup)
+`sb.sh` 面向一台只有公网 IPv4 的 Ubuntu 24.04 LTS VPS（root + systemd）。它部署 sing-box 1.14.11 服务端，同时生成 sing-box、FlClash 和 Shadowrocket 三类客户端配置，由 Caddy 在指定 HTTP 端口提供订阅和客户端规则集。
 
-`sb.sh` 面向一台只有公网 IPv4 的 Ubuntu 24.04 LTS VPS（root + systemd）。它部署 sing-box 1.14.11 服务端，同时生成 sing-box、FlClash 和 Shadowrocket 三类客户端配置，由 Caddy 在指定 HTTP 端口提供订阅。
-
-项目不购买域名，不使用公开管理面板，不修改 SSH 配置，不操作云防火墙。`sb.sh` 会安装为 `/usr/local/bin/sb`。
-
-## 一键部署
-
-先在 Lightsail（或云防火墙）放行：
-
-| 协议 | 端口 | 用途 |
-|---|---:|---|
-| TCP | 22 | SSH |
-| TCP | 443 | VLESS + REALITY |
-| UDP | 8443 | Hysteria2 |
-| TCP | 18080 | HTTP 订阅 |
-
-公网 IPv4 请先附加并绑定静态 IP。停机再开机后，未绑定的公网 IPv4 会变，客户端全部失效。
-
-在 VPS 上执行：
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/Chaobin8/my-singbox-setup/main/sb.sh -o /tmp/sb.sh
-sudo SB_PUBLIC_IP=你的静态IPv4 bash /tmp/sb.sh install
-```
-
-不要用 `curl | bash`。脚本用 `$0` 安装自身，管道执行时拿不到脚本路径。
-
-装完后：
-
-```bash
-sudo sb links
-sudo sb doctor
-```
-
-`sb links` 会打印三条带 token 的订阅地址。不要发到聊天群或工单。
-
-## 常用指令
-
-安装后命令是 `sb`，改系统状态的操作需要 root。
-
-```bash
-# 看状态、订阅、诊断
-sudo sb status
-sudo sb links
-sudo sb doctor
-sudo sb client show
-
-# 看凭据（会打出 UUID、密码、私钥，不要截图外发）
-sudo sb creds
-
-# 改参数后会立即发布；加 --no-apply 只改状态
-sudo sb client set public-ip 你的静态IPv4
-sudo sb client set reality-port 443
-sudo sb client set hy2-port 8443
-sudo sb client set subscription-port 18080
-sudo sb client set target www.apple.com
-sudo sb client set hy2-sni www.apple.com
-sudo sb client set fingerprint chrome
-sudo sb client set default-mode Rule
-
-# 轮换凭据
-sudo sb client rotate uuid
-sudo sb client rotate hy2-password
-sudo sb client rotate token
-sudo sb client rotate cert
-
-# 目标站、日志、发布、回滚
-sudo sb target test
-sudo sb target test www.microsoft.com
-sudo sb logs sing-box 200
-sudo sb logs caddy 100
-sudo sb apply
-sudo sb rollback --list
-sudo sb rollback
-
-# 菜单和帮助
-sudo sb
-sb help
-sb version
-```
-
-打开管理菜单：
-
-```bash
-sudo sb
-```
-
-菜单 8 项：状态、服务端配置、订阅链接、发布与回滚、目标站测试、凭据与安全、日志与诊断、帮助。
+项目不购买域名，不使用公开管理面板，不修改 SSH 配置，不操作云安全组。`sb.sh` 会安装为 `/usr/local/bin/sb`。
 
 ## 项目功能与边界
 
@@ -98,7 +12,7 @@ sudo sb
 |---|---|---:|
 | sing-box | VLESS + REALITY + `xtls-rprx-vision` | TCP 443 |
 | sing-box | Hysteria2，自签证书并使用固定值校验 | UDP 8443 |
-| Caddy | 纯 HTTP 订阅文件服务，token 路径隔离 | TCP 18080 |
+| Caddy | 纯 HTTP 订阅与规则集文件服务 | TCP 18080 |
 
 生成的订阅为：
 
@@ -110,11 +24,14 @@ sudo sb
 
 - sing-box 固定为官方 SagerNet 1.14.11 发布包，amd64 与 arm64 均校验 SHA256。
 - Caddy、jq、Python、PyYAML、UFW 等来自 Ubuntu 24.04 软件源。
-- 规则集来自 SagerNet 官方仓库：
-  - `https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs`
-  - `https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs`
+- 规则集由 VPS 从 SagerNet 官方仓库下载并托管：
+  - 下载源优先 `testingcf.jsdelivr.net`，失败时回退 `raw.githubusercontent.com`。
+  - 下载并校验 `.srs` 后保存在 `/var/lib/sb/rules`。
+  - 客户端订阅中的规则集 URL 指向本机 `http://<公网IP>:<订阅端口>/rules/<tag>.srs`，不再直接访问 jsDelivr。
+  - 规则集：`geosite-category-ads-all`、`geosite-cn`、`geosite-google`、`geosite-tencent`、`geoip-cn`、`geosite-openai`、`geosite-anthropic`、`geosite-google-gemini`、`geosite-youtube`、`geosite-netflix`、`geosite-telegram`、`geosite-geolocation-!cn`。
+  - `sb-rules.timer` 每天自动刷新，也可执行 `sudo sb rules refresh`。
 
-本工具不部署服务端 TUN、公共 API、Clash API 对外监听、广告拦截、fake-IP、CDN、WebSocket、mux 或 HTTP 伪装。Hysteria2 使用 sing-box 生成的 RSA/ECDSA 自签证书，不使用 Ed25519 证书。
+服务端不部署 TUN、公共 API、CDN、WebSocket、mux 或 HTTP 伪装；SFA/SFW 客户端分流模板按 fscarmen 风格，包含 fake-IP、广告过滤和仅监听 `127.0.0.1:9090` 的本地 API。FlClash YAML 仍不写 DNS/TUN，由 App 管理。Hysteria2 使用 sing-box 生成的 RSA/ECDSA 自签证书，不使用 Ed25519 证书。
 
 ## 环境要求
 
@@ -139,28 +56,26 @@ sudo sb
 
 未设置 `SB_TARGET` 时，安装依次测试 `www.microsoft.com`、`www.apple.com`、`www.amazon.com`、`www.cloudflare.com`、`dl.google.com`、`www.bing.com`，选择第一个实际支持 TLS 1.3 且协商出 ALPN h2 的站点。
 
-## 防火墙端口
+## AWS 安全组端口
 
-Lightsail 防火墙、EC2 安全组都要单独放行。脚本只改本机 UFW，不会改云防火墙。最终端口以 `sb links` 和 `sb client show` 为准。
+在能访问 VPS 前，AWS 安全组至少应放行以下入站规则。最终端口以 `sb links` 和 `sb client show` 为准。
 
 | 协议 | 默认端口 | 来源建议 | 用途 |
 |---|---:|---|---|
 | TCP | 22，以及 `sshd -T` 列出的其他 SSH 端口 | 仅你的管理 IP | SSH 管理 |
 | TCP | 443 | 客户端使用的网络 | VLESS + REALITY |
 | UDP | 8443 | 客户端使用的网络 | Hysteria2 |
-| TCP | 18080 | 客户端使用的网络 | Caddy HTTP 订阅 |
+| TCP | 18080 | 客户端使用的网络 | Caddy HTTP 订阅与规则集 |
 
 脚本还会允许当前 `SSH_CONNECTION` 中的服务器端口。AWS 安全组必须另行放行：UFW 和 AWS 安全组是两道独立过滤，脚本不能替你修改安全组。
 
-## 手动安装
+## 一键安装
 
-也可以先把 `sb.sh` 上传到 VPS，在该文件所在目录执行：
+把 `sb.sh` 上传到一台**一次性、非生产** Ubuntu 24.04 VPS，在该文件所在目录执行：
 
 ```bash
-sudo SB_PUBLIC_IP=你的静态IPv4 bash sb.sh install
+sudo bash sb.sh install
 ```
-
-未设置 `SB_PUBLIC_IP` 时，脚本会依次尝试 AWS IMDSv2 和公网 IPv4 查询服务。Lightsail 建议始终显式传入静态 IPv4。
 
 不要在普通 Windows 或 macOS 主系统上运行安装命令。完整安装会安装 apt 包、改时区、改 sysctl、写 UFW 规则、安装 systemd 服务并启动监听端口。
 
@@ -175,8 +90,9 @@ sudo SB_PUBLIC_IP=你的静态IPv4 bash sb.sh install
 7. 先追加 SSH 的 UFW 允许规则，再追加三个 SB 服务端口；不重置现有 UFW 规则。
 8. 初始化凭据、REALITY 密钥、Hysteria2 证书和状态文件。
 9. 安装并启用 sing-box systemd 服务。
-10. 校验并发布服务端、客户端、Caddy 与订阅文件，检查两个服务和三条本地 HTTP URL。
-11. 把脚本自身安装到 `/usr/local/bin/sb`。
+10. 校验并发布服务端、客户端、Caddy 与订阅文件；VPS 下载并校验规则集到 `/var/lib/sb/rules`，检查两个服务和本地 HTTP URL。
+11. 写入并启用 `sb-rules.timer`，每天自动刷新客户端规则集。
+12. 把脚本自身安装到 `/usr/local/bin/sb`。
 
 安装可安全重跑。已有 `state.json` 时会保留现有凭据；已有成功发布版本时会走快照发布流程。首次发布失败不会写出 `applied-state.json`，脚本会保留 `state.json` 并明确失败；修复环境后重新运行同一条 `install` 命令即可恢复。
 
@@ -219,21 +135,30 @@ sudo sb links
 
 - VLESS + REALITY + Vision，使用 XUDP 和目标站指定的 SNI。
 - Hysteria2，使用公网 IP、默认 `www.apple.com` SNI 和 `certificate_public_key_sha256` 固定值。
-- 名为 `proxy` 的选择器，顺序是 `reality`、`hysteria2`，默认 `reality`。
-- 含 IPv4、IPv6 地址的 TUN，MTU 1400、`auto_route: true`，不设置 `strict_route`。
-- 本地 DNS 与经代理访问的 `1.1.1.1` DoH。
+- 采用 fscarmen 的 SFA sing-box 模板：
+  - `♻️ 自动选择`：在 `reality`、`hysteria2` 之间 URL-test。
+  - `🤖 AI`、`▶️ YouTube`（同时承载 Netflix）、`📱 Telegram`、`✈️ Proxy` 选择器。
+  - `✈️ Proxy` 包含自动选择、直连和两个节点；服务组包含自动选择、Proxy 和两个节点。
+- TUN 使用 IPv4 地址 `172.19.0.1/30`、`auto_route`、`strict_route` 和平台 HTTP 代理；另监听本地 `127.0.0.1:7890` mixed 入站。SFA 文档说明其不实现 `strict_route`，该字段会被忽略。
+- DNS 使用本地 DoH、经自动选择组访问的 `8.8.8.8` TLS、fake-IP，并拒绝 AAAA。
+- 路由顺序：广告过滤 → 私网直连 → AI → YouTube/Netflix → Telegram → Google → Tencent → CN 域名/CN IP 直连 → 非 CN 域名 → 自动选择。
+- 12 个 rule-set 的 URL 指向 VPS 的 `http://<公网IP>:<订阅端口>/rules/<tag>.srs`；SFA 从 VPS 下载并缓存，不再直接访问 jsDelivr。
+- 显式 Google 规则放在 CN 规则之前，避免当前 `geosite-cn` 中的 `dl.google.com` 把 Google Play 下载流量判成直连；Tencent 规则用于让 QQ 等腾讯流量优先直连。
+- 本地 Clash API 监听 `127.0.0.1:9090`，没有对公网开放。
 
 默认使用 `Rule`。导入后 SFA/SFW 的模式卡片应包含 `Rule`、`Global`、`Direct`，默认卡片为 `Rule`：
 
-- `Rule`：私网和国内规则直连，其余走 `proxy`。
-- `Global`：路由到 `proxy`。
+- `Rule`：广告规则 reject，CN 域名/CN IP 直连，AI/YouTube/Telegram 等走对应组，其余非 CN 走自动选择。
+- `Global`：路由到 `✈️ Proxy`。
 - `Direct`：直连。
+
+> 这份订阅仍然按“每条连接的域名/IP”分流。要固定某个 App 是否走 VPN，请使用 SFA 的 Per-App Proxy；它是 SFA 客户端层的应用开关，不是本订阅的一部分。Play 商店版 SFA 的 Per-App Proxy 可能要求 Shizuku 或 Root。
 
 配置中有本地 `clash_api.default_mode`，但没有 `external_controller`，不会监听公开 API。客户端自身的本地 Clash API 可通过 `GET /configs` 查看 `mode` 和 `mode-list`。
 
 ### FlClash：`mihomo.yaml`
 
-在 FlClash 中新建远程订阅或导入本地 YAML。配置文件包含 `SB-Reality`、`SB-Hysteria2` 和名为 `Proxy` 的手动选择组，默认规则最后一条是 `MATCH,Proxy`。
+在 FlClash 中新建远程订阅或导入本地 YAML。配置文件包含 `SB-Reality`、`SB-Hysteria2`、`Proxy` 手动选择组、`Auto` URL-test 组以及 `AI`、`YouTube`、`Netflix`、`Telegram` 服务组；默认规则最后一条是 `MATCH,Proxy`。
 
 默认 `mode: rule`，App 中可以手动切换代理组内的节点或切换模式。`mihomo.yaml` 明确不写 `dns`，也不写 `tun`；DNS 和 TUN 由 FlClash App 自身管理。
 
@@ -254,14 +179,32 @@ sudo sb links
 
 这份订阅不包含 Hysteria2，也不附带自定义 `.conf`、自定义规则或自定义 DNS。小火箭的全局路由请选择“配置”；Hysteria2 不在小火箭订阅里，如需 Hysteria2 请使用 SFA/SFW 或 FlClash。
 
-## 命令说明
+## 常用命令
 
-完整指令集在页首「常用指令」。这里只补行为：
+以下系统查询和变更命令需要 root：
 
-- `sb target test [host]` 可用非 root 执行，只做 DNS/TCP/TLS 探测。
-- `sb status` 显示服务、端口、待发布修改和快照数量，不显示 token 或密码。
-- `sb client set` / `sb client rotate` 默认改完立即 `apply`。加 `--no-apply` 只写 `state.json`。
-- 指定快照回滚：`sudo sb rollback 20261226T120000Z-a1b2c3`。
+```bash
+sudo sb status
+sudo sb links
+sudo sb creds
+sudo sb target test
+sudo sb target test www.microsoft.com
+sudo sb logs sing-box 200
+sudo sb logs caddy 100
+sudo sb rules refresh
+sudo sb doctor
+sudo sb client show
+sudo sb apply
+sudo sb rollback --list
+sudo sb rollback
+sudo sb rollback 20261226T120000Z-a1b2c3
+sb help
+sb version
+```
+
+`sb target test [host]` 可用非 root 用户执行，只做 DNS/TCP/TLS 探测并输出结果。
+
+`sb status` 显示服务状态、端口、是否存在待发布修改以及快照数量，不显示 token 或密码。
 
 ## 客户端参数修改
 
@@ -334,13 +277,16 @@ sudo sb client rotate cert --no-apply
 | `/var/lib/sb/sub` | `750 root:caddy` | 当前订阅根目录 |
 | `/var/lib/sb/sub/<token>` | `750 root:caddy` | 当前 token 目录 |
 | `/var/lib/sb/sub/<token>/*` | `640 root:caddy` | 三份订阅文件 |
+| `/var/lib/sb/rules` | `750 root:caddy` | 12 个托管的 `.srs` 规则集 |
+| `/var/lib/sb/rules/*.srs` | `640 root:caddy` | 公开规则集文件 |
 | `/etc/caddy/Caddyfile` | `644 root:root` | 不含 token 或凭据的网站配置 |
+| `/etc/systemd/system/sb-rules.timer` | `644 root:root` | 每日规则集刷新定时器 |
 | `/usr/local/bin/sing-box` | root 所有的可执行文件 | 固定官方版本 |
 | `/usr/local/bin/sb` | root 所有的可执行文件 | 本项目安装后的命令 |
 | `/var/backups/sb` | `700 root:root` | 快照和首次安装前原始配置备份；Caddy 无访问权限 |
 | `/var/backups/sb/original-config` | `700 root:root` | 首次安装前的 Caddyfile、`/etc/sing-box` 和存在性清单 |
 
-Caddy 的站点根永远只有当前 token 目录；隐藏文件被 `hide .*` 排除，未开启 `browse`。目录请求和不存在路径不会生成目录列表。
+Caddy 提供两个路径：`/rules/*` 公开托管规则集，`/<token>/*` 提供当前 token 的订阅。订阅路径仍只包含当前 token 目录；隐藏文件被 `hide .*` 排除，未开启 `browse`，目录请求和不存在路径不会生成目录列表。规则集是 SagerNet 的公开数据，不含 token 或用户凭据；任何人都可以下载 `/rules/*.srs`。
 
 Caddy 配置使用 `http://:<端口>` 形式并显式 `bind 0.0.0.0`，不会误写成只匹配 `Host: 0.0.0.0` 的站点。全局日志为 `output discard`，站点没有 access log，且关闭 admin API。响应包含：
 
@@ -359,10 +305,11 @@ X-Robots-Tag: noindex, nofollow
 2. 如 `cert_pending` 为 true，先在私有临时目录生成证书并计算两个固定值；新 state 只在最终成功后写入。
 3. 从新 state 渲染服务端、三类客户端订阅及 Caddyfile。
 4. 用当前官方 sing-box 校验服务端与客户端，用 PyYAML 校验 Mihomo，用严格 base64 解码校验 Shadowrocket，用 Caddy 校验网站配置。
-5. 为已有成功版本创建快照：state、applied-state、服务端配置、Caddyfile、证书和整个订阅目录。
-6. 增加所需 UFW 规则，暂存新订阅，再切换证书、配置和当前 token 目录。
-7. 重启 sing-box 和 Caddy，等待 active，检查三条本地 HTTP URL 都返回 200。
-8. 成功后才写 state 与 applied-state，删除旧 token 目录并裁剪快照。
+5. 如果 `/var/lib/sb/rules` 缺少规则集，VPS 下载、校验并安装；同时增加所需 UFW 规则。
+6. 为已有成功版本创建快照：state、applied-state、服务端配置、Caddyfile、证书和整个订阅目录。
+7. 暂存新订阅，再切换证书、配置和当前 token 目录。
+8. 重启 sing-box 和 Caddy，等待 active，检查三条订阅和 12 个规则集的本地 HTTP URL 都返回 200。
+9. 成功后才写 state 与 applied-state，删除旧 token 目录并裁剪快照；安装/刷新 `sb-rules.timer`。
 
 任何部署或健康检查失败：
 
@@ -387,7 +334,7 @@ sudo sb rollback
 sudo sb rollback 20261226T120000Z-a1b2c3
 ```
 
-快照 `manifest.json` 记录每个文件的 SHA256。回滚前先检查清单、文件集合、哈希、必要文件、applied token 和三个订阅文件；损坏或不完整的快照不会被执行。真正恢复前会为当前版本另建一个仅本次事务可见的安全快照。恢复内容包括 state、applied-state、服务端配置、Caddyfile、两份证书文件及订阅目录；随后重新校验配置、重启服务、检查 active/端口/HTTP。如果目标快照恢复后仍失败，就恢复事务前版本。
+快照 `manifest.json` 记录每个文件的 SHA256。回滚前先检查清单、文件集合、哈希、必要文件、applied token 和三个订阅文件；损坏或不完整的快照不会被执行。真正恢复前会为当前版本另建一个仅本次事务可见的安全快照。恢复内容包括 state、applied-state、服务端配置、Caddyfile、两份证书文件及订阅目录；随后重新校验配置、重启服务、检查 active/端口/HTTP。规则集是独立缓存的公开数据，不随 `sb rollback` 回滚；旧版 Caddyfile 没有 `/rules` 路由时，回滚后的 HTTP 检查会跳过规则集。如果目标快照恢复后仍失败，就恢复事务前版本。
 
 成功的自动发布快照最多保留 10 个，名称按 UTC 时间排序。备份目录不位于 Caddy 的站点根下。
 
@@ -405,6 +352,7 @@ sudo sb rollback 20261226T120000Z-a1b2c3
 
 - **订阅是明文 HTTP。** token、客户端 UUID、Hysteria2 密码和 REALITY 公钥会出现在订阅响应中。公网链路、代理、浏览器或抓包者可能看到这些内容。HTTP 只适合过渡方案；高安全场景应自行增加受信网络、VPN 或 TLS 反向代理，但本项目明确不提供域名和 HTTPS 订阅。
 - **token URL 就是访问凭据。** 泄露后，对方可以读取整套客户端配置并消耗流量。怀疑泄露时立即 `sudo sb client rotate token`；成功发布后旧链接失效。
+- **托管的规则集是公开的。** `/rules/*` 不带 token，任何人都可以下载；SagerNet 规则集本身是公开数据，不含用户凭据。规则下载会暴露 VPS IP 和访问量；Caddy 不记录 access log。
 - **Rule 模式的中国大陆规则是直连。** 访问国内站点时，目标站看到的是客户端自己的真实公网 IP，而不是 VPS IP。需要隐藏所有目标侧来源地址时请手动使用 `Global`，但这会改变流量路径和速度。
 - **没有域名、正式证书、公开面板或 HTTPS 订阅。** Hysteria2 自签证书只通过固定值校验，不依赖公共 CA；这不会把订阅服务变成 HTTPS。
 - **三个监听端口均可能被云安全组或网络封锁。** 修改端口后仍需在 AWS 安全组放行；脚本不会操作安全组。
@@ -433,5 +381,10 @@ sudo sb rollback 20261226T120000Z-a1b2c3
 - Caddy 2.6.2 校验 Caddyfile；隔离运行后确认订阅文件返回 200、四个规定响应头和根目录 404。
 - 用官方 1.14.11 的隔离测试配置（移除主机的 TUN 入站和远程规则集，仅在回环地址临时开启 API）检查 Clash API：默认 `mode` 为 `Rule`，`mode-list` 为 `Rule`、`Global`、`Direct`。
 - 用官方 1.14.11 实际生成 Hysteria2 密钥/证书并交叉复核两种证书固定值。
+- fscarmen 风格 SFA 分流：12 个 rule_set、fake-IP、广告过滤、AI/YouTube/Telegram/Proxy 组、URL-test 以及 Google/Tencent 优先级规则通过 `sing-box check`。
+- VPS 规则下载函数实际下载并校验 12 个 `.srs` 文件；SFA 订阅的规则 URL 指向 VPS `/rules/*.srs`。
+- Caddy 2.6.2 隔离运行确认 `/rules/*`、token 订阅路径返回 200，目录请求返回 404。
+- 修改后的 SFA Clash API 仍返回 `mode: Rule`、`mode-list: [Rule, Global, Direct]`。
+- FlClash 保持保守增强（不写 DNS/TUN，无广告过滤、无 fake-IP）；SFA 的 Per-App Proxy 应用层开关需在客户端设置。
 
 没有执行完整 Ubuntu 安装和真机客户端测试；相关信息以上述限制为准。
