@@ -24,6 +24,8 @@ readonly HY2_KEY="/etc/sing-box/hy2.key"
 readonly SB_LIB_DIR="/var/lib/sb"
 readonly SUB_ROOT="/var/lib/sb/sub"
 readonly RULES_DIR="/var/lib/sb/rules"
+readonly RULE_SOURCE_VERSION="metacubex-cn-v1"
+readonly RULE_SOURCE_MARKER="/var/lib/sb/rules-source"
 readonly RULES_SERVICE="/etc/systemd/system/sb-rules.service"
 readonly RULES_TIMER="/etc/systemd/system/sb-rules.timer"
 readonly CADDYFILE="/etc/caddy/Caddyfile"
@@ -32,18 +34,8 @@ readonly ORIGINAL_BACKUP="/var/backups/sb/original-config"
 readonly SING_BOX_SERVICE="/etc/systemd/system/sing-box.service"
 readonly TARGET_CANDIDATES=(www.microsoft.com www.apple.com www.amazon.com www.cloudflare.com dl.google.com www.bing.com)
 RULE_SET_TAGS=(
-    geosite-category-ads-all
     geosite-cn
-    geosite-google
-    geosite-tencent
     geoip-cn
-    geosite-openai
-    geosite-anthropic
-    geosite-google-gemini
-    geosite-youtube
-    geosite-netflix
-    geosite-telegram
-    geosite-geolocation-!cn
 )
 readonly RULE_SET_TAGS
 
@@ -595,6 +587,31 @@ server = {
 }
 write_json("config.json", server)
 
+google_domains = [
+    "google.com", "googleplay.com", "googleapis.com", "googleapis.cn",
+    "gstatic.com", "gstatic.cn", "googleusercontent.com", "ggpht.com",
+    "ggpht.cn", "gvt1.com", "gvt2.com", "gvt3.com", "gvt1-cn.com",
+    "gvt2-cn.com", "gvt3-cn.com", "xn--ngstr-lra8j.com",
+    "xn--ngstr-cn-8za9o.com", "googlezip.net", "android.com", "1e100.net",
+]
+telegram_domains = [
+    "telegram.org", "t.me", "telegram.me", "telesco.pe", "telegra.ph",
+    "tdesktop.com", "telegram.dog", "cdn-telegram.org",
+]
+proxy_domains = google_domains + telegram_domains
+local_dns_domains = [
+    "lan", "local", "localhost", "msftconnecttest.com", "msftncsi.com",
+    "ptlogin2.qq.com", "market.xiaomi.com", "ntp.org", "time.apple.com",
+    "time.windows.com", "ntp.aliyun.com", "ntp.tencent.com",
+]
+telegram_ip_cidrs = [
+    "91.108.4.0/22", "91.108.8.0/22", "91.108.12.0/22",
+    "91.108.16.0/22", "91.108.20.0/22", "91.108.56.0/22",
+    "149.154.160.0/20", "91.105.192.0/23", "185.76.151.0/24",
+    "95.161.64.0/20", "2001:b28:f23d::/48", "2001:b28:f23f::/48",
+    "2001:67c:4e8::/48", "2001:b28:f23c::/48", "2a0a:f280::/32",
+]
+
 client = {
     "log": {"level": "warn", "timestamp": True},
     "experimental": {
@@ -605,22 +622,29 @@ client = {
             "default_mode": mode,
         },
     },
-    "ntp": {"enabled": True, "server": "time.apple.com", "server_port": 123, "interval": "60m"},
     "http_clients": [{"tag": "http-client-direct"}],
     "dns": {
         "servers": [
-            {"type": "tls", "tag": "google", "detour": "♻️ 自动选择", "server": "8.8.8.8"},
-            {"type": "https", "tag": "local", "server": "223.5.5.5"},
             {"type": "fakeip", "tag": "fakeip", "inet4_range": "198.18.0.0/15"},
+            {"type": "udp", "tag": "dns-cn", "server": "223.5.5.5", "server_port": 53},
+            {"type": "https", "tag": "dns-proxy", "server": "8.8.8.8", "detour": "✈️ Proxy"},
         ],
         "rules": [
-            {"clash_mode": "Direct", "action": "route", "server": "local"},
-            {"clash_mode": "Global", "action": "route", "server": "google"},
-            {"query_type": ["AAAA"], "action": "reject"},
-            {"rule_set": "geosite-cn", "action": "route", "server": "local"},
-            {"query_type": ["A"], "action": "route", "server": "fakeip"},
+            {"clash_mode": "Direct", "action": "route", "server": "dns-cn"},
+            {"clash_mode": "Global", "query_type": ["A", "AAAA"], "action": "route", "server": "fakeip"},
+            {"clash_mode": "Global", "action": "route", "server": "dns-proxy"},
+            {"domain_suffix": proxy_domains, "query_type": ["A", "AAAA"], "action": "route", "server": "fakeip"},
+            {"domain_suffix": proxy_domains, "action": "route", "server": "dns-proxy"},
+            {"rule_set": ["geosite-cn"], "action": "route", "server": "dns-cn"},
+            {"domain_suffix": local_dns_domains, "action": "route", "server": "dns-cn"},
+            {"query_type": ["A", "AAAA"], "action": "route", "server": "fakeip"},
         ],
-        "strategy": "prefer_ipv4",
+        "final": "dns-proxy",
+        "strategy": "ipv4_only",
+        "cache_capacity": 4096,
+        "optimistic": {"enabled": True, "timeout": "72h"},
+        "timeout": "10s",
+        "reverse_mapping": True,
     },
     "inbounds": [
         {
@@ -687,135 +711,55 @@ client = {
         },
         {
             "type": "selector",
-            "tag": "🤖 AI",
-            "outbounds": ["♻️ 自动选择", "✈️ Proxy", "reality", "hysteria2"],
-        },
-        {
-            "type": "selector",
-            "tag": "▶️ YouTube",
-            "outbounds": ["♻️ 自动选择", "✈️ Proxy", "reality", "hysteria2"],
-        },
-        {
-            "type": "selector",
-            "tag": "📱 Telegram",
-            "outbounds": ["♻️ 自动选择", "✈️ Proxy", "reality", "hysteria2"],
-        },
-        {
-            "type": "selector",
             "tag": "✈️ Proxy",
-            "outbounds": ["♻️ 自动选择", "🎯 direct", "reality", "hysteria2"],
+            "outbounds": ["♻️ 自动选择", "reality", "hysteria2"],
         },
         {"type": "direct", "tag": "🎯 direct"},
-        {"type": "block", "tag": "block"},
     ],
     "route": {
         "default_http_client": "http-client-direct",
         "rules": [
             {"action": "sniff"},
-            {"clash_mode": "Direct", "outbound": "🎯 direct"},
-            {"clash_mode": "Global", "outbound": "✈️ Proxy"},
-            {"protocol": "dns", "action": "hijack-dns"},
-            {"rule_set": "geosite-category-ads-all", "action": "reject"},
-            {"ip_is_private": True, "outbound": "🎯 direct"},
             {
                 "type": "logical",
                 "mode": "or",
                 "rules": [
-                    {"rule_set": ["geosite-openai", "geosite-anthropic", "geosite-google-gemini"]},
-                    {
-                        "domain_suffix": [
-                            "chatgpt.com", "claude.ai", "gateway.ai.cloudflare.com",
-                            "grok.com", "groq.com", "meta.ai", "openart.ai",
-                            "openrouter.ai", "perplexity.ai", "x.ai",
-                        ]
-                    },
+                    {"protocol": ["dns"]},
+                    {"port": 53},
                 ],
-                "outbound": "🤖 AI",
+                "action": "hijack-dns",
             },
-            {"rule_set": ["geosite-youtube", "geosite-netflix"], "outbound": "▶️ YouTube"},
-            {"rule_set": "geosite-telegram", "outbound": "📱 Telegram"},
-            {"rule_set": "geosite-google", "outbound": "✈️ Proxy"},
-            {"rule_set": "geosite-tencent", "outbound": "🎯 direct"},
+            {"network": ["tcp", "udp"], "port": 853, "action": "reject"},
+            {"ip_is_private": True, "outbound": "🎯 direct"},
+            {"ip_cidr": [f"{public_ip}/32"], "outbound": "🎯 direct"},
+            {"network": ["udp"], "port": 123, "outbound": "🎯 direct"},
+            {"clash_mode": "Global", "network": ["udp"], "port": 443, "action": "reject"},
+            {"clash_mode": "Global", "outbound": "✈️ Proxy"},
+            {"clash_mode": "Direct", "outbound": "🎯 direct"},
+            {"domain_suffix": google_domains, "network": ["udp"], "port": 443, "action": "reject"},
+            {"domain_suffix": google_domains, "outbound": "✈️ Proxy"},
+            {"domain_suffix": telegram_domains, "outbound": "✈️ Proxy"},
+            {"ip_cidr": telegram_ip_cidrs, "outbound": "✈️ Proxy"},
             {"rule_set": ["geosite-cn", "geoip-cn"], "outbound": "🎯 direct"},
-            {"rule_set": "geosite-geolocation-!cn", "outbound": "♻️ 自动选择"},
+            {"network": ["udp"], "port": 443, "action": "reject"},
         ],
         "rule_set": [
             {
                 "type": "remote",
-                "tag": "geosite-category-ads-all",
-                "url": "https://testingcf.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-category-ads-all.srs",
-                "update_interval": "24h0m0s",
-            },
-            {
-                "type": "remote",
                 "tag": "geosite-cn",
-                "url": "https://testingcf.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-cn.srs",
-                "update_interval": "24h0m0s",
-            },
-            {
-                "type": "remote",
-                "tag": "geosite-google",
-                "url": "https://testingcf.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-google.srs",
-                "update_interval": "24h0m0s",
-            },
-            {
-                "type": "remote",
-                "tag": "geosite-tencent",
-                "url": "https://testingcf.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-tencent.srs",
+                "url": "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geosite/cn.srs",
                 "update_interval": "24h0m0s",
             },
             {
                 "type": "remote",
                 "tag": "geoip-cn",
-                "url": "https://testingcf.jsdelivr.net/gh/SagerNet/sing-geoip@rule-set/geoip-cn.srs",
-                "update_interval": "24h0m0s",
-            },
-            {
-                "type": "remote",
-                "tag": "geosite-openai",
-                "url": "https://testingcf.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-openai.srs",
-                "update_interval": "24h0m0s",
-            },
-            {
-                "type": "remote",
-                "tag": "geosite-anthropic",
-                "url": "https://testingcf.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-anthropic.srs",
-                "update_interval": "24h0m0s",
-            },
-            {
-                "type": "remote",
-                "tag": "geosite-google-gemini",
-                "url": "https://testingcf.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-google-gemini.srs",
-                "update_interval": "24h0m0s",
-            },
-            {
-                "type": "remote",
-                "tag": "geosite-youtube",
-                "url": "https://testingcf.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-youtube.srs",
-                "update_interval": "24h0m0s",
-            },
-            {
-                "type": "remote",
-                "tag": "geosite-netflix",
-                "url": "https://testingcf.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-netflix.srs",
-                "update_interval": "24h0m0s",
-            },
-            {
-                "type": "remote",
-                "tag": "geosite-telegram",
-                "url": "https://testingcf.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-telegram.srs",
-                "update_interval": "24h0m0s",
-            },
-            {
-                "type": "remote",
-                "tag": "geosite-geolocation-!cn",
-                "url": "https://testingcf.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-geolocation-!cn.srs",
+                "url": "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geoip/cn.srs",
                 "update_interval": "24h0m0s",
             },
         ],
-        "final": "♻️ 自动选择",
+        "final": "✈️ Proxy",
         "auto_detect_interface": True,
-        "default_domain_resolver": "local",
+        "default_domain_resolver": "dns-cn",
     },
 }
 for rule_set_entry in client["route"]["rule_set"]:
@@ -1025,20 +969,32 @@ tun = client["inbounds"][0]
 assert tun["address"] == "172.19.0.1/30" and tun["auto_route"] is True and tun["strict_route"] is True
 assert "platform" in tun and tun["platform"]["http_proxy"]["enabled"] is True
 assert [item["tag"] for item in client["outbounds"]] == [
-    "reality", "hysteria2", "♻️ 自动选择", "🤖 AI", "▶️ YouTube",
-    "📱 Telegram", "✈️ Proxy", "🎯 direct", "block",
+    "reality", "hysteria2", "♻️ 自动选择", "✈️ Proxy", "🎯 direct",
 ]
 assert client["outbounds"][2]["type"] == "urltest"
 assert client["outbounds"][2]["outbounds"] == ["reality", "hysteria2"]
-assert client["outbounds"][3]["outbounds"] == ["♻️ 自动选择", "✈️ Proxy", "reality", "hysteria2"]
-assert client["route"]["final"] == "♻️ 自动选择"
+assert client["outbounds"][3]["type"] == "selector"
+assert client["outbounds"][3]["outbounds"] == ["♻️ 自动选择", "reality", "hysteria2"]
+assert client["route"]["final"] == "✈️ Proxy"
 assert client["experimental"]["clash_api"]["external_controller"] == "127.0.0.1:9090"
 assert client["experimental"]["clash_api"]["default_mode"] == state["default_mode"]
+assert "ntp" not in client
+assert client["dns"]["final"] == "dns-proxy"
+assert client["dns"]["strategy"] == "ipv4_only"
+assert {item["tag"] for item in client["dns"]["servers"]} == {"fakeip", "dns-cn", "dns-proxy"}
+assert all(item.get("tag") in {"geosite-cn", "geoip-cn"} for item in client["route"]["rule_set"])
+assert any(
+    isinstance(rule.get("domain_suffix"), list) and "googleapis.cn" in rule["domain_suffix"]
+    for rule in client["route"]["rules"]
+)
+assert any(
+    isinstance(rule.get("ip_cidr"), list) and "149.154.160.0/20" in rule["ip_cidr"]
+    for rule in client["route"]["rules"]
+)
 assert any(item.get("tag") == "fakeip" for item in client["dns"]["servers"])
-assert any(rule.get("rule_set") == "geosite-category-ads-all" and rule.get("action") == "reject" for rule in client["route"]["rules"])
 assert client["route"]["default_http_client"] == "http-client-direct"
 assert client["http_clients"] == [{"tag": "http-client-direct"}]
-assert len(client["route"]["rule_set"]) == 12
+assert len(client["route"]["rule_set"]) == 2
 rules_base = f"http://{state['public_ip']}:{state['subscription']['port']}/rules/"
 for rule_set_entry in client["route"]["rule_set"]:
     assert rule_set_entry["url"] == rules_base + rule_set_entry["tag"] + ".srs"
@@ -1218,18 +1174,39 @@ rule_set_repo_for() {
 
 rule_set_upstream_url() {
     local tag="$1" repo
+    case "$tag" in
+        geosite-cn)
+            printf 'https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geosite/cn.srs\n'
+            return 0
+            ;;
+        geoip-cn)
+            printf 'https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geoip/cn.srs\n'
+            return 0
+            ;;
+    esac
     repo="$(rule_set_repo_for "$tag")"
     printf 'https://testingcf.jsdelivr.net/gh/SagerNet/%s@rule-set/%s.srs\n' "$repo" "$tag"
 }
 
 rule_set_fallback_url() {
     local tag="$1" repo
+    case "$tag" in
+        geosite-cn)
+            printf 'https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/cn.srs\n'
+            return 0
+            ;;
+        geoip-cn)
+            printf 'https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/cn.srs\n'
+            return 0
+            ;;
+    esac
     repo="$(rule_set_repo_for "$tag")"
     printf 'https://raw.githubusercontent.com/SagerNet/%s/rule-set/%s.srs\n' "$repo" "$tag"
 }
 
 rule_sets_ready() {
     local tag
+    [[ "$(cat -- "$RULE_SOURCE_MARKER" 2>/dev/null || true)" == "$RULE_SOURCE_VERSION" ]] || return 1
     for tag in "${RULE_SET_TAGS[@]}"; do
         [[ -s "$RULES_DIR/$tag.srs" ]] || return 1
         [[ "$(head -c 3 -- "$RULES_DIR/$tag.srs")" == "SRS" ]] || return 1
@@ -1278,6 +1255,8 @@ install_rule_sets() {
         [[ -s "$src/$tag.srs" ]] || return 1
         atomic_install_file "$src/$tag.srs" "$RULES_DIR/$tag.srs" 640 root caddy || return 1
     done
+    printf '%s\n' "$RULE_SOURCE_VERSION" > "$src/rule-source" || return 1
+    atomic_install_file "$src/rule-source" "$RULE_SOURCE_MARKER" 600 root root || return 1
     return 0
 }
 
@@ -1288,7 +1267,7 @@ ensure_rule_sets() {
     fi
     dir="$(make_tmp)/rules"
     install -d -m 700 -o root -g root "$dir" || die "无法创建规则集临时目录。"
-    say "VPS 正在下载客户端规则集（10 个）..."
+    say "VPS 正在下载客户端规则集（2 个）..."
     download_rule_sets "$dir" || die "无法下载客户端规则集；现有规则未发布。"
     install_rule_sets "$dir" || die "无法安装客户端规则集；现有规则未发布。"
     ok "客户端规则集已下载并托管到 $RULES_DIR"
@@ -2487,7 +2466,7 @@ cmd_doctor() {
     if [[ -f "$APPLIED_STATE" ]]; then
         if check_subscriptions_http "$APPLIED_STATE"; then
             if grep -q 'handle_path /rules/' "$CADDYFILE" 2>/dev/null; then
-                doctor_pass "三条已发布订阅和 10 个规则集经本地 HTTP 返回 200"
+                doctor_pass "三条已发布订阅和 2 个规则集经本地 HTTP 返回 200"
             else
                 doctor_pass "三条已发布订阅经本地 HTTP 返回 200"
             fi
@@ -2495,7 +2474,7 @@ cmd_doctor() {
             doctor_fail "已发布订阅或托管规则集的本地 HTTP 检查失败"
         fi
         if grep -q 'handle_path /rules/' "$CADDYFILE" 2>/dev/null; then
-            if rule_sets_ready; then doctor_pass "10 个客户端规则集已由 VPS 托管"; else doctor_fail "客户端规则集缺失或损坏"; fi
+            if rule_sets_ready; then doctor_pass "2 个客户端规则集已由 VPS 托管"; else doctor_fail "客户端规则集缺失或损坏"; fi
             if systemctl is-active --quiet sb-rules.timer; then doctor_pass "规则集自动更新 timer active"; else doctor_warn "规则集自动更新 timer 未启用"; fi
         fi
         cp -- "$APPLIED_STATE" "$tmp/state.json"

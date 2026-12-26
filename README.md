@@ -24,14 +24,16 @@
 
 - sing-box 固定为官方 SagerNet 1.14.11 发布包，amd64 与 arm64 均校验 SHA256。
 - Caddy、jq、Python、PyYAML、UFW 等来自 Ubuntu 24.04 软件源。
-- 规则集由 VPS 从 SagerNet 官方仓库下载并托管：
+- 规则集由 VPS 从 MetaCubeX 下载并托管：
   - 下载源优先 `testingcf.jsdelivr.net`，失败时回退 `raw.githubusercontent.com`。
   - 下载并校验 `.srs` 后保存在 `/var/lib/sb/rules`。
   - 客户端订阅中的规则集 URL 指向本机 `http://<公网IP>:<订阅端口>/rules/<tag>.srs`，不再直接访问 jsDelivr。
-  - 规则集：`geosite-category-ads-all`、`geosite-cn`、`geosite-google`、`geosite-tencent`、`geoip-cn`、`geosite-openai`、`geosite-anthropic`、`geosite-google-gemini`、`geosite-youtube`、`geosite-netflix`、`geosite-telegram`、`geosite-geolocation-!cn`。
+  - 规则集（2 个）：`geosite-cn`、`geoip-cn`。
+  - `geosite-cn` / `geoip-cn` 使用 MetaCubeX 大列表（约 10 万条域名后缀），避免 SagerNet 版本里 Google CDN 正则把 Google Play 误判为直连；显式 Google/Telegram 域名规则放在 CN 规则之前。
+  - 规则集带来源版本标记；旧服务器上已有旧的 `geosite-cn` / `geoip-cn` 时，更新脚本会自动判定需要重新下载，不会继续使用旧 SagerNet 数据。
   - `sb-rules.timer` 每天自动刷新，也可执行 `sudo sb rules refresh`。
 
-服务端不部署 TUN、公共 API、CDN、WebSocket、mux 或 HTTP 伪装；SFA/SFW 客户端分流模板按 fscarmen 风格，包含 fake-IP、广告过滤和仅监听 `127.0.0.1:9090` 的本地 API。FlClash YAML 仍不写 DNS/TUN，由 App 管理。Hysteria2 使用 sing-box 生成的 RSA/ECDSA 自签证书，不使用 Ed25519 证书。
+服务端不部署 TUN、公共 API、CDN、WebSocket、mux 或 HTTP 伪装；SFA/SFW 客户端分流模板参考成熟多协议配置移植了规则模式，显式处理 Google/Telegram、采用 MetaCubeX 大 CN 列表、fake-IP 和 QUIC 拒绝，包含仅监听 `127.0.0.1:9090` 的本地 API。FlClash YAML 仍不写 DNS/TUN，由 App 管理。Hysteria2 使用 sing-box 生成的 RSA/ECDSA 自签证书，不使用 Ed25519 证书。
 
 ## 环境要求
 
@@ -135,26 +137,26 @@ sudo sb links
 
 - VLESS + REALITY + Vision，使用 XUDP 和目标站指定的 SNI。
 - Hysteria2，使用公网 IP、默认 `www.apple.com` SNI 和 `certificate_public_key_sha256` 固定值。
-- 采用 fscarmen 的 SFA sing-box 模板：
+- 采用移植后的 SFA sing-box 规则模式：
   - `♻️ 自动选择`：在 `reality`、`hysteria2` 之间 URL-test。
-  - `🤖 AI`、`▶️ YouTube`（同时承载 Netflix）、`📱 Telegram`、`✈️ Proxy` 选择器。
-  - `✈️ Proxy` 包含自动选择、直连和两个节点；服务组包含自动选择、Proxy 和两个节点。
+  - `✈️ Proxy` 选择器只包含自动选择和两个节点，不包含直连，避免显式代理规则误走直连。
 - TUN 使用 IPv4 地址 `172.19.0.1/30`、`auto_route`、`strict_route` 和平台 HTTP 代理；另监听本地 `127.0.0.1:7890` mixed 入站。SFA 文档说明其不实现 `strict_route`，该字段会被忽略。
-- DNS 使用本地 DoH、经自动选择组访问的 `8.8.8.8` TLS、fake-IP，并拒绝 AAAA。
-- 路由顺序：广告过滤 → 私网直连 → AI → YouTube/Netflix → Telegram → Google → Tencent → CN 域名/CN IP 直连 → 非 CN 域名 → 自动选择。
-- 12 个 rule-set 的 URL 指向 VPS 的 `http://<公网IP>:<订阅端口>/rules/<tag>.srs`；SFA 从 VPS 下载并缓存，不再直接访问 jsDelivr。
-- 显式 Google 规则放在 CN 规则之前，避免当前 `geosite-cn` 中的 `dl.google.com` 把 Google Play 下载流量判成直连；Tencent 规则用于让 QQ 等腾讯流量优先直连。
+- DNS 使用 `dns-cn`（UDP `223.5.5.5`）、经 `✈️ Proxy` 的 `dns-proxy`（`8.8.8.8` HTTPS）和 fake-IP；Google/Telegram 的 A/AAAA 走 fake-IP，本地/内网域名走 `dns-cn`。
+- 路由顺序：模式分流/私网/服务器 IP/NTP → Google QUIC 拒绝 → Google 显式代理 → Telegram 显式代理与 IP 段 → CN 域名/CN IP 直连 → 非 CN QUIC 拒绝 → `✈️ Proxy`。
+- 2 个 rule-set 的 URL 指向 VPS 的 `http://<公网IP>:<订阅端口>/rules/<tag>.srs`；SFA 从 VPS 下载并缓存，不再直接访问 jsDelivr。
+- `geosite-cn` / `geoip-cn` 采用 MetaCubeX 大列表；显式 Google/Telegram 规则放在 CN 之前，避免 `googleapis.cn` 等域名被 MetaCubeX 大列表误判为直连；QUIC 拒绝、Telegram IP 段和 `dns-cn`/`dns-proxy` 分流均按参考配置移植。
+- 移除了客户端 `ntp` 段，避免直连 `time.apple.com` 的 UDP 123 超时日志。
 - 本地 Clash API 监听 `127.0.0.1:9090`，没有对公网开放。
 
 默认使用 `Rule`。导入后 SFA/SFW 的模式卡片应包含 `Rule`、`Global`、`Direct`，默认卡片为 `Rule`：
 
-- `Rule`：广告规则 reject，CN 域名/CN IP 直连，AI/YouTube/Telegram 等走对应组，其余非 CN 走自动选择。
+- `Rule`：Google/Telegram 规则显式走代理，CN 域名/CN IP 直连，其余非 CN 走 `✈️ Proxy`。
 - `Global`：路由到 `✈️ Proxy`。
 - `Direct`：直连。
 
 > 这份订阅仍然按“每条连接的域名/IP”分流。要固定某个 App 是否走 VPN，请使用 SFA 的 Per-App Proxy；它是 SFA 客户端层的应用开关，不是本订阅的一部分。Play 商店版 SFA 的 Per-App Proxy 可能要求 Shizuku 或 Root。
 
-配置中有本地 `clash_api.default_mode`，但没有 `external_controller`，不会监听公开 API。客户端自身的本地 Clash API 可通过 `GET /configs` 查看 `mode` 和 `mode-list`。
+配置中有本地 `clash_api.default_mode` 和 `external_controller`（`127.0.0.1:9090`），不会监听公网 API。客户端自身的本地 Clash API 可通过 `GET /configs` 查看 `mode` 和 `mode-list`。
 
 ### FlClash：`mihomo.yaml`
 
@@ -277,7 +279,7 @@ sudo sb client rotate cert --no-apply
 | `/var/lib/sb/sub` | `750 root:caddy` | 当前订阅根目录 |
 | `/var/lib/sb/sub/<token>` | `750 root:caddy` | 当前 token 目录 |
 | `/var/lib/sb/sub/<token>/*` | `640 root:caddy` | 三份订阅文件 |
-| `/var/lib/sb/rules` | `750 root:caddy` | 12 个托管的 `.srs` 规则集 |
+| `/var/lib/sb/rules` | `750 root:caddy` | 2 个托管的 `.srs` 规则集 |
 | `/var/lib/sb/rules/*.srs` | `640 root:caddy` | 公开规则集文件 |
 | `/etc/caddy/Caddyfile` | `644 root:root` | 不含 token 或凭据的网站配置 |
 | `/etc/systemd/system/sb-rules.timer` | `644 root:root` | 每日规则集刷新定时器 |
@@ -286,7 +288,7 @@ sudo sb client rotate cert --no-apply
 | `/var/backups/sb` | `700 root:root` | 快照和首次安装前原始配置备份；Caddy 无访问权限 |
 | `/var/backups/sb/original-config` | `700 root:root` | 首次安装前的 Caddyfile、`/etc/sing-box` 和存在性清单 |
 
-Caddy 提供两个路径：`/rules/*` 公开托管规则集，`/<token>/*` 提供当前 token 的订阅。订阅路径仍只包含当前 token 目录；隐藏文件被 `hide .*` 排除，未开启 `browse`，目录请求和不存在路径不会生成目录列表。规则集是 SagerNet 的公开数据，不含 token 或用户凭据；任何人都可以下载 `/rules/*.srs`。
+Caddy 提供两个路径：`/rules/*` 公开托管规则集，`/<token>/*` 提供当前 token 的订阅。订阅路径仍只包含当前 token 目录；隐藏文件被 `hide .*` 排除，未开启 `browse`，目录请求和不存在路径不会生成目录列表。规则集是 MetaCubeX 的公开数据，不含 token 或用户凭据；任何人都可以下载 `/rules/*.srs`。
 
 Caddy 配置使用 `http://:<端口>` 形式并显式 `bind 0.0.0.0`，不会误写成只匹配 `Host: 0.0.0.0` 的站点。全局日志为 `output discard`，站点没有 access log，且关闭 admin API。响应包含：
 
@@ -308,7 +310,7 @@ X-Robots-Tag: noindex, nofollow
 5. 如果 `/var/lib/sb/rules` 缺少规则集，VPS 下载、校验并安装；同时增加所需 UFW 规则。
 6. 为已有成功版本创建快照：state、applied-state、服务端配置、Caddyfile、证书和整个订阅目录。
 7. 暂存新订阅，再切换证书、配置和当前 token 目录。
-8. 重启 sing-box 和 Caddy，等待 active，检查三条订阅和 12 个规则集的本地 HTTP URL 都返回 200。
+8. 重启 sing-box 和 Caddy，等待 active，检查三条订阅和 2 个规则集的本地 HTTP URL 都返回 200。
 9. 成功后才写 state 与 applied-state，删除旧 token 目录并裁剪快照；安装/刷新 `sb-rules.timer`。
 
 任何部署或健康检查失败：
@@ -352,7 +354,7 @@ sudo sb rollback 20261226T120000Z-a1b2c3
 
 - **订阅是明文 HTTP。** token、客户端 UUID、Hysteria2 密码和 REALITY 公钥会出现在订阅响应中。公网链路、代理、浏览器或抓包者可能看到这些内容。HTTP 只适合过渡方案；高安全场景应自行增加受信网络、VPN 或 TLS 反向代理，但本项目明确不提供域名和 HTTPS 订阅。
 - **token URL 就是访问凭据。** 泄露后，对方可以读取整套客户端配置并消耗流量。怀疑泄露时立即 `sudo sb client rotate token`；成功发布后旧链接失效。
-- **托管的规则集是公开的。** `/rules/*` 不带 token，任何人都可以下载；SagerNet 规则集本身是公开数据，不含用户凭据。规则下载会暴露 VPS IP 和访问量；Caddy 不记录 access log。
+- **托管的规则集是公开的。** `/rules/*` 不带 token，任何人都可以下载；托管的 MetaCubeX 规则集本身是公开数据，不含用户凭据。规则下载会暴露 VPS IP 和访问量；Caddy 不记录 access log。
 - **Rule 模式的中国大陆规则是直连。** 访问国内站点时，目标站看到的是客户端自己的真实公网 IP，而不是 VPS IP。需要隐藏所有目标侧来源地址时请手动使用 `Global`，但这会改变流量路径和速度。
 - **没有域名、正式证书、公开面板或 HTTPS 订阅。** Hysteria2 自签证书只通过固定值校验，不依赖公共 CA；这不会把订阅服务变成 HTTPS。
 - **三个监听端口均可能被云安全组或网络封锁。** 修改端口后仍需在 AWS 安全组放行；脚本不会操作安全组。
@@ -381,8 +383,8 @@ sudo sb rollback 20261226T120000Z-a1b2c3
 - Caddy 2.6.2 校验 Caddyfile；隔离运行后确认订阅文件返回 200、四个规定响应头和根目录 404。
 - 用官方 1.14.11 的隔离测试配置（移除主机的 TUN 入站和远程规则集，仅在回环地址临时开启 API）检查 Clash API：默认 `mode` 为 `Rule`，`mode-list` 为 `Rule`、`Global`、`Direct`。
 - 用官方 1.14.11 实际生成 Hysteria2 密钥/证书并交叉复核两种证书固定值。
-- fscarmen 风格 SFA 分流：12 个 rule_set、fake-IP、广告过滤、AI/YouTube/Telegram/Proxy 组、URL-test 以及 Google/Tencent 优先级规则通过 `sing-box check`。
-- VPS 规则下载函数实际下载并校验 12 个 `.srs` 文件；SFA 订阅的规则 URL 指向 VPS `/rules/*.srs`。
+- 移植后的 SFA 分流：2 个 rule_set、MetaCubeX CN 大列表、fake-IP、显式 Google/Telegram + Telegram IP、QUIC 拒绝、`dns-cn`/`dns-proxy`、URL-test 通过 `sing-box check`。
+- VPS 规则下载函数实际下载并校验 2 个 `.srs` 文件；SFA 订阅的规则 URL 指向 VPS `/rules/*.srs`。
 - Caddy 2.6.2 隔离运行确认 `/rules/*`、token 订阅路径返回 200，目录请求返回 404。
 - 修改后的 SFA Clash API 仍返回 `mode: Rule`、`mode-list: [Rule, Global, Direct]`。
 - FlClash 保持保守增强（不写 DNS/TUN，无广告过滤、无 fake-IP）；SFA 的 Per-App Proxy 应用层开关需在客户端设置。
