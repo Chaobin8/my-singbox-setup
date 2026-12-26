@@ -768,6 +768,36 @@ for rule_set_entry in client["route"]["rule_set"]:
     )
 write_json("sing-box.json", client)
 
+mihomo_rules = [
+    "DOMAIN-SUFFIX,local,DIRECT",
+    "DOMAIN-SUFFIX,lan,DIRECT",
+    "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
+    "IP-CIDR,100.64.0.0/10,DIRECT,no-resolve",
+    "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
+    "IP-CIDR,169.254.0.0/16,DIRECT,no-resolve",
+    "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve",
+    "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
+    "IP-CIDR,224.0.0.0/4,DIRECT,no-resolve",
+    "IP-CIDR,255.255.255.255/32,DIRECT,no-resolve",
+    f"IP-CIDR,{public_ip}/32,DIRECT,no-resolve",
+    "AND,((NETWORK,UDP),(DST-PORT,123)),DIRECT",
+    "DST-PORT,853,REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(GEOSITE,google)),REJECT",
+]
+mihomo_rules += [f"DOMAIN-SUFFIX,{domain},Proxy" for domain in google_domains]
+mihomo_rules += [f"DOMAIN-SUFFIX,{domain},Proxy" for domain in telegram_domains]
+for cidr in telegram_ip_cidrs:
+    if ":" in cidr:
+        mihomo_rules.append(f"IP-CIDR6,{cidr},Proxy,no-resolve")
+    else:
+        mihomo_rules.append(f"IP-CIDR,{cidr},Proxy,no-resolve")
+mihomo_rules += [
+    "GEOSITE,cn,DIRECT",
+    "GEOIP,CN,DIRECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT",
+    "MATCH,Proxy",
+]
+
 mihomo = {
     "mode": "rule",
     "log-level": "info",
@@ -806,7 +836,7 @@ mihomo = {
         {
             "name": "Proxy",
             "type": "select",
-            "proxies": ["SB-Reality", "SB-Hysteria2", "Auto"],
+            "proxies": ["Auto", "SB-Reality", "SB-Hysteria2"],
         },
         {
             "name": "Auto",
@@ -816,64 +846,8 @@ mihomo = {
             "tolerance": 50,
             "proxies": ["SB-Reality", "SB-Hysteria2"],
         },
-        {
-            "name": "AI",
-            "type": "select",
-            "proxies": ["Auto", "Proxy", "SB-Reality", "SB-Hysteria2"],
-        },
-        {
-            "name": "YouTube",
-            "type": "select",
-            "proxies": ["Auto", "Proxy", "SB-Reality", "SB-Hysteria2"],
-        },
-        {
-            "name": "Netflix",
-            "type": "select",
-            "proxies": ["Auto", "Proxy", "SB-Reality", "SB-Hysteria2"],
-        },
-        {
-            "name": "Telegram",
-            "type": "select",
-            "proxies": ["Auto", "Proxy", "SB-Reality", "SB-Hysteria2"],
-        },
     ],
-    "rules": [
-        "DOMAIN-SUFFIX,local,DIRECT",
-        "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
-        "IP-CIDR,100.64.0.0/10,DIRECT,no-resolve",
-        "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
-        "IP-CIDR,169.254.0.0/16,DIRECT,no-resolve",
-        "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve",
-        "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
-        "IP-CIDR,224.0.0.0/4,DIRECT,no-resolve",
-        "IP-CIDR,255.255.255.255/32,DIRECT,no-resolve",
-        "GEOSITE,youtube,YouTube",
-        "DOMAIN-SUFFIX,openai.com,AI",
-        "DOMAIN-SUFFIX,chatgpt.com,AI",
-        "DOMAIN-SUFFIX,oaistatic.com,AI",
-        "DOMAIN-SUFFIX,oaiusercontent.com,AI",
-        "DOMAIN-SUFFIX,anthropic.com,AI",
-        "DOMAIN-SUFFIX,claude.ai,AI",
-        "DOMAIN-SUFFIX,claudeusercontent.com,AI",
-        "DOMAIN-SUFFIX,gemini.google.com,AI",
-        "DOMAIN-SUFFIX,bard.google.com,AI",
-        "DOMAIN-SUFFIX,generativelanguage.googleapis.com,AI",
-        "DOMAIN-SUFFIX,aistudio.google.com,AI",
-        "DOMAIN-SUFFIX,grok.com,AI",
-        "DOMAIN-SUFFIX,groq.com,AI",
-        "DOMAIN-SUFFIX,meta.ai,AI",
-        "DOMAIN-SUFFIX,openart.ai,AI",
-        "DOMAIN-SUFFIX,openrouter.ai,AI",
-        "DOMAIN-SUFFIX,perplexity.ai,AI",
-        "DOMAIN-SUFFIX,x.ai,AI",
-        "GEOSITE,netflix,Netflix",
-        "GEOSITE,telegram,Telegram",
-        "GEOSITE,google,Proxy",
-        "GEOSITE,tencent,DIRECT",
-        "GEOSITE,cn,DIRECT",
-        "GEOIP,CN,DIRECT",
-        "MATCH,Proxy",
-    ],
+    "rules": mihomo_rules,
 }
 write_text(
     "mihomo.yaml",
@@ -1003,10 +977,24 @@ assert mihomo["mode"] == "rule" and mihomo["ipv6"] is False and mihomo["allow-la
 assert "dns" not in mihomo and "tun" not in mihomo
 assert len(mihomo["proxies"]) == 2
 assert mihomo["proxies"][1]["fingerprint"] == state["hysteria2"]["cert_sha256"]
-assert mihomo["proxy-groups"][0]["proxies"] == ["SB-Reality", "SB-Hysteria2", "Auto"]
+assert [item["name"] for item in mihomo["proxy-groups"]] == ["Proxy", "Auto"]
+assert mihomo["proxy-groups"][0]["proxies"] == ["Auto", "SB-Reality", "SB-Hysteria2"]
 assert mihomo["proxy-groups"][1]["type"] == "url-test"
 assert mihomo["proxy-groups"][1]["proxies"] == ["SB-Reality", "SB-Hysteria2"]
-assert mihomo["rules"][-1] == "MATCH,Proxy"
+mihomo_rule_set = mihomo["rules"]
+assert "GEOSITE,google,Proxy" not in mihomo_rule_set
+assert "GEOSITE,telegram,Telegram" not in mihomo_rule_set
+assert "GEOSITE,youtube,YouTube" not in mihomo_rule_set
+assert "GEOSITE,tencent,DIRECT" not in mihomo_rule_set
+assert "DOMAIN-SUFFIX,google.com,Proxy" in mihomo_rule_set
+assert "DOMAIN-SUFFIX,googleapis.cn,Proxy" in mihomo_rule_set
+assert "DOMAIN-SUFFIX,telegram.org,Proxy" in mihomo_rule_set
+assert "IP-CIDR,149.154.160.0/20,Proxy,no-resolve" in mihomo_rule_set
+assert "IP-CIDR6,2001:b28:f23d::/48,Proxy,no-resolve" in mihomo_rule_set
+assert "AND,((NETWORK,UDP),(DST-PORT,443),(GEOSITE,google)),REJECT" in mihomo_rule_set
+assert "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT" in mihomo_rule_set
+assert mihomo_rule_set.index("DOMAIN-SUFFIX,googleapis.cn,Proxy") < mihomo_rule_set.index("GEOSITE,cn,DIRECT")
+assert mihomo_rule_set[-1] == "MATCH,Proxy"
 
 encoded = open(os.path.join(out_dir, "shadowrocket.txt"), encoding="ascii").read().strip()
 decoded = base64.b64decode(encoded, validate=True).decode("utf-8")
@@ -2567,6 +2555,89 @@ cmd_rules() {
     refresh_rule_sets
 }
 
+cmd_uninstall() {
+    local assume_yes=0 caddy_original=false sing_box_original=false restore_caddy=false
+    local manifest="$ORIGINAL_BACKUP/original-manifest.json"
+    case "${1:-}" in
+        --yes)
+            [[ $# -eq 1 ]] || die "用法：sb uninstall [--yes]"
+            assume_yes=1
+            ;;
+        "")
+            ;;
+        *)
+            die "用法：sb uninstall [--yes]"
+            ;;
+    esac
+    [[ "$EUID" -eq 0 ]] || die "请使用 sudo 运行卸载。"
+
+    if [[ ! -f "$STATE_FILE" && ! -f "$manifest" && ! -x "$SELF_PATH" && ! -d "$SB_LIB_DIR" ]]; then
+        die "未发现 SB 安装痕迹。"
+    fi
+
+    if [[ -f "$manifest" ]]; then
+        caddy_original="$(jq -r '.caddyfile_present // false' "$manifest")" ||
+            die "无法读取安装前备份清单。"
+        sing_box_original="$(jq -r '.sing_box_path_present // false' "$manifest")" ||
+            die "无法读取安装前备份清单。"
+        if [[ "$caddy_original" == "true" ]]; then
+            [[ -f "$ORIGINAL_BACKUP/Caddyfile" ]] ||
+                die "原始 Caddyfile 备份缺失，卸载中止。"
+            restore_caddy=true
+        fi
+        if [[ "$sing_box_original" == "true" ]]; then
+            [[ -d "$ORIGINAL_BACKUP/sing-box" ]] ||
+                die "原始 /etc/sing-box 备份缺失，卸载中止。"
+        fi
+    fi
+
+    if [[ "$assume_yes" != "1" ]]; then
+        say "即将删除 SB 服务、配置、订阅和规则集。"
+        say "安装前存在 Caddyfile 或 /etc/sing-box 时，会恢复备份。"
+        say "不会卸载 apt 软件包，不会删除 UFW 规则，也不会恢复 sysctl/时区设置。"
+        local confirmation
+        read -r -p "输入 yes 确认卸载: " confirmation || die "已取消。"
+        [[ "$confirmation" == "yes" ]] || die "已取消。"
+    fi
+
+    systemctl disable --now sb-rules.timer 2>/dev/null || true
+    systemctl stop sb-rules.service 2>/dev/null || true
+    systemctl disable --now sing-box.service 2>/dev/null || true
+    systemctl disable --now caddy.service 2>/dev/null || true
+
+    rm -f -- "$RULES_SERVICE" "$RULES_TIMER" "$SING_BOX_SERVICE"
+
+    if [[ "$sing_box_original" == "true" ]]; then
+        rm -rf -- "$SERVER_CONFIG_DIR"
+        cp -a -- "$ORIGINAL_BACKUP/sing-box" "$SERVER_CONFIG_DIR" ||
+            die "恢复 /etc/sing-box 备份失败。"
+    else
+        rm -rf -- "$SERVER_CONFIG_DIR"
+    fi
+
+    if [[ "$caddy_original" == "true" ]]; then
+        cp -a -- "$ORIGINAL_BACKUP/Caddyfile" "$CADDYFILE" ||
+            die "恢复 Caddyfile 备份失败。"
+    else
+        rm -f -- "$CADDYFILE"
+    fi
+
+    rm -f -- "$SELF_PATH" "$SING_BOX_BIN"
+    rm -rf -- "$STATE_DIR" "$SB_LIB_DIR" "$SNAPSHOT_ROOT"
+    systemctl daemon-reload 2>/dev/null || true
+
+    if [[ "$restore_caddy" == "true" ]]; then
+        systemctl enable --now caddy.service >/dev/null 2>&1 ||
+            warn "原始 Caddyfile 已恢复，但 Caddy 启动失败，请检查。"
+    fi
+
+    ok "SB 已卸载。"
+    say "apt 软件包、UFW 规则、sysctl/时区设置未清理；Caddy 软件包仍保留。"
+    if [[ "$sing_box_original" == "true" ]]; then
+        say "已恢复 /etc/sing-box 原配置；原 sing-box systemd 服务未备份，需要时请自行恢复。"
+    fi
+}
+
 cmd_version() {
     say "sb ${SB_VERSION}"
     say "目标 sing-box ${SING_BOX_VERSION}"
@@ -2589,6 +2660,7 @@ SB - Ubuntu 24.04 单机 sing-box 一键部署工具
   sb logs <sing-box|caddy> [行数]  查看 systemd 日志
   sb rules refresh                 立即重新下载并刷新 VPS 托管的规则集
   sb doctor                        检查二进制、配置、权限、服务、端口、规则集和 HTTP
+  sb uninstall [--yes]             一键卸载 SB 生成的服务、配置和订阅
   sb client show                   显示不含秘密的客户端参数
   sb client set <key> <value> [--no-apply]
   sb client rotate <uuid|hy2-password|token|cert> [--no-apply]
@@ -2743,6 +2815,7 @@ main() {
         rules) cmd_rules "$@" ;;
         logs) cmd_logs "$@" ;;
         doctor) cmd_doctor "$@" ;;
+        uninstall) cmd_uninstall "$@" ;;
         client)
             local action="${1:-}"
             [[ $# -gt 0 ]] && shift
