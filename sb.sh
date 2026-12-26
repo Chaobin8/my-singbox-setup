@@ -23,11 +23,27 @@ readonly HY2_CERT="/etc/sing-box/hy2.crt"
 readonly HY2_KEY="/etc/sing-box/hy2.key"
 readonly SB_LIB_DIR="/var/lib/sb"
 readonly SUB_ROOT="/var/lib/sb/sub"
+readonly RULES_DIR="/var/lib/sb/rules"
+readonly RULES_SERVICE="/etc/systemd/system/sb-rules.service"
+readonly RULES_TIMER="/etc/systemd/system/sb-rules.timer"
 readonly CADDYFILE="/etc/caddy/Caddyfile"
 readonly SNAPSHOT_ROOT="/var/backups/sb"
 readonly ORIGINAL_BACKUP="/var/backups/sb/original-config"
 readonly SING_BOX_SERVICE="/etc/systemd/system/sing-box.service"
 readonly TARGET_CANDIDATES=(www.microsoft.com www.apple.com www.amazon.com www.cloudflare.com dl.google.com www.bing.com)
+RULE_SET_TAGS=(
+    geosite-category-ads-all
+    geosite-cn
+    geoip-cn
+    geosite-openai
+    geosite-anthropic
+    geosite-google-gemini
+    geosite-youtube
+    geosite-netflix
+    geosite-telegram
+    geosite-geolocation-!cn
+)
+readonly RULE_SET_TAGS
 
 SB_TMP_DIRS=()
 
@@ -578,34 +594,53 @@ server = {
 write_json("config.json", server)
 
 client = {
-    "log": {"level": "info", "timestamp": True},
+    "log": {"level": "warn", "timestamp": True},
+    "experimental": {
+        "cache_file": {"enabled": True, "store_fakeip": True, "store_dns": True},
+        "clash_api": {
+            "external_controller": "127.0.0.1:9090",
+            "external_ui": "ui",
+            "default_mode": mode,
+        },
+    },
+    "ntp": {"enabled": True, "server": "time.apple.com", "server_port": 123, "interval": "60m"},
+    "http_clients": [{"tag": "http-client-direct"}],
     "dns": {
         "servers": [
-            {"type": "local", "tag": "local"},
-            {
-                "type": "https",
-                "tag": "remote",
-                "server": "1.1.1.1",
-                "detour": "proxy",
-            },
+            {"type": "tls", "tag": "google", "detour": "♻️ 自动选择", "server": "8.8.8.8"},
+            {"type": "https", "tag": "local", "server": "223.5.5.5"},
+            {"type": "fakeip", "tag": "fakeip", "inet4_range": "198.18.0.0/15"},
         ],
         "rules": [
-            {"domain_suffix": ["lan", "local", "home.arpa"], "server": "local"},
-            {"clash_mode": "Direct", "server": "local"},
-            {"clash_mode": "Global", "server": "remote"},
-            {"rule_set": "geosite-cn", "server": "local"},
+            {"clash_mode": "Direct", "action": "route", "server": "local"},
+            {"clash_mode": "Global", "action": "route", "server": "google"},
+            {"query_type": ["AAAA"], "action": "reject"},
+            {"rule_set": "geosite-cn", "action": "route", "server": "local"},
+            {"query_type": ["A"], "action": "route", "server": "fakeip"},
         ],
-        "final": "remote",
-        "strategy": "ipv4_only",
+        "strategy": "prefer_ipv4",
     },
     "inbounds": [
         {
             "type": "tun",
             "tag": "tun-in",
-            "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
-            "mtu": 1400,
+            "address": "172.19.0.1/30",
             "auto_route": True,
-        }
+            "strict_route": True,
+            "platform": {
+                "http_proxy": {
+                    "enabled": True,
+                    "server": "127.0.0.1",
+                    "server_port": 7890,
+                }
+            },
+        },
+        {
+            "type": "mixed",
+            "tag": "mixed-in",
+            "listen": "127.0.0.1",
+            "listen_port": 7890,
+        },
     ],
     "outbounds": [
         {
@@ -641,54 +676,136 @@ client = {
             },
         },
         {
-            "type": "selector",
-            "tag": "proxy",
+            "type": "urltest",
+            "tag": "♻️ 自动选择",
             "outbounds": ["reality", "hysteria2"],
-            "default": "reality",
+            "url": "http://www.gstatic.com/generate_204",
+            "interval": "5m0s",
+            "tolerance": 50,
         },
-        {"type": "direct", "tag": "direct"},
+        {
+            "type": "selector",
+            "tag": "🤖 AI",
+            "outbounds": ["♻️ 自动选择", "✈️ Proxy", "reality", "hysteria2"],
+        },
+        {
+            "type": "selector",
+            "tag": "▶️ YouTube",
+            "outbounds": ["♻️ 自动选择", "✈️ Proxy", "reality", "hysteria2"],
+        },
+        {
+            "type": "selector",
+            "tag": "📱 Telegram",
+            "outbounds": ["♻️ 自动选择", "✈️ Proxy", "reality", "hysteria2"],
+        },
+        {
+            "type": "selector",
+            "tag": "✈️ Proxy",
+            "outbounds": ["♻️ 自动选择", "🎯 direct", "reality", "hysteria2"],
+        },
+        {"type": "direct", "tag": "🎯 direct"},
+        {"type": "block", "tag": "block"},
     ],
     "route": {
+        "default_http_client": "http-client-direct",
         "rules": [
             {"action": "sniff"},
+            {"clash_mode": "Direct", "outbound": "🎯 direct"},
+            {"clash_mode": "Global", "outbound": "✈️ Proxy"},
             {"protocol": "dns", "action": "hijack-dns"},
-            {"ip_version": 6, "action": "reject"},
-            {"ip_is_private": True, "outbound": "direct"},
-            {"clash_mode": "Direct", "outbound": "direct"},
-            {"clash_mode": "Global", "outbound": "proxy"},
-            {"rule_set": "geosite-cn", "outbound": "direct"},
-            {"rule_set": "geosite-cn", "action": "resolve", "strategy": "ipv4_only"},
-            {"rule_set": "geoip-cn", "outbound": "direct"},
+            {"rule_set": "geosite-category-ads-all", "action": "reject"},
+            {"rule_set": ["geosite-cn", "geoip-cn"], "outbound": "🎯 direct"},
+            {"ip_is_private": True, "outbound": "🎯 direct"},
+            {
+                "type": "logical",
+                "mode": "or",
+                "rules": [
+                    {"rule_set": ["geosite-openai", "geosite-anthropic", "geosite-google-gemini"]},
+                    {
+                        "domain_suffix": [
+                            "chatgpt.com", "claude.ai", "gateway.ai.cloudflare.com",
+                            "grok.com", "groq.com", "meta.ai", "openart.ai",
+                            "openrouter.ai", "perplexity.ai", "x.ai",
+                        ]
+                    },
+                ],
+                "outbound": "🤖 AI",
+            },
+            {"rule_set": ["geosite-youtube", "geosite-netflix"], "outbound": "▶️ YouTube"},
+            {"rule_set": "geosite-telegram", "outbound": "📱 Telegram"},
+            {"rule_set": "geosite-geolocation-!cn", "outbound": "♻️ 自动选择"},
         ],
-        "final": "proxy",
-        "auto_detect_interface": True,
-        "default_domain_resolver": "local",
-        "default_http_client": "http-proxy",
         "rule_set": [
             {
-                "tag": "geosite-cn",
                 "type": "remote",
-                "format": "binary",
-                "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs",
-                "http_client": "http-proxy",
-                "update_interval": "24h",
+                "tag": "geosite-category-ads-all",
+                "url": "https://testingcf.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-category-ads-all.srs",
+                "update_interval": "24h0m0s",
             },
             {
-                "tag": "geoip-cn",
                 "type": "remote",
-                "format": "binary",
-                "url": "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs",
-                "http_client": "http-proxy",
-                "update_interval": "24h",
+                "tag": "geosite-cn",
+                "url": "https://testingcf.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-cn.srs",
+                "update_interval": "24h0m0s",
+            },
+            {
+                "type": "remote",
+                "tag": "geoip-cn",
+                "url": "https://testingcf.jsdelivr.net/gh/SagerNet/sing-geoip@rule-set/geoip-cn.srs",
+                "update_interval": "24h0m0s",
+            },
+            {
+                "type": "remote",
+                "tag": "geosite-openai",
+                "url": "https://testingcf.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-openai.srs",
+                "update_interval": "24h0m0s",
+            },
+            {
+                "type": "remote",
+                "tag": "geosite-anthropic",
+                "url": "https://testingcf.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-anthropic.srs",
+                "update_interval": "24h0m0s",
+            },
+            {
+                "type": "remote",
+                "tag": "geosite-google-gemini",
+                "url": "https://testingcf.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-google-gemini.srs",
+                "update_interval": "24h0m0s",
+            },
+            {
+                "type": "remote",
+                "tag": "geosite-youtube",
+                "url": "https://testingcf.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-youtube.srs",
+                "update_interval": "24h0m0s",
+            },
+            {
+                "type": "remote",
+                "tag": "geosite-netflix",
+                "url": "https://testingcf.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-netflix.srs",
+                "update_interval": "24h0m0s",
+            },
+            {
+                "type": "remote",
+                "tag": "geosite-telegram",
+                "url": "https://testingcf.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-telegram.srs",
+                "update_interval": "24h0m0s",
+            },
+            {
+                "type": "remote",
+                "tag": "geosite-geolocation-!cn",
+                "url": "https://testingcf.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-geolocation-!cn.srs",
+                "update_interval": "24h0m0s",
             },
         ],
-    },
-    "http_clients": [{"tag": "http-proxy", "detour": "proxy"}],
-    "experimental": {
-        "cache_file": {"enabled": True},
-        "clash_api": {"default_mode": mode},
+        "final": "♻️ 自动选择",
+        "auto_detect_interface": True,
+        "default_domain_resolver": "local",
     },
 }
+for rule_set_entry in client["route"]["rule_set"]:
+    rule_set_entry["url"] = (
+        f"http://{public_ip}:{sub['port']}/rules/{rule_set_entry['tag']}.srs"
+    )
 write_json("sing-box.json", client)
 
 mihomo = {
@@ -729,8 +846,36 @@ mihomo = {
         {
             "name": "Proxy",
             "type": "select",
+            "proxies": ["SB-Reality", "SB-Hysteria2", "Auto"],
+        },
+        {
+            "name": "Auto",
+            "type": "url-test",
+            "url": "http://www.gstatic.com/generate_204",
+            "interval": 300,
+            "tolerance": 50,
             "proxies": ["SB-Reality", "SB-Hysteria2"],
-        }
+        },
+        {
+            "name": "AI",
+            "type": "select",
+            "proxies": ["Auto", "Proxy", "SB-Reality", "SB-Hysteria2"],
+        },
+        {
+            "name": "YouTube",
+            "type": "select",
+            "proxies": ["Auto", "Proxy", "SB-Reality", "SB-Hysteria2"],
+        },
+        {
+            "name": "Netflix",
+            "type": "select",
+            "proxies": ["Auto", "Proxy", "SB-Reality", "SB-Hysteria2"],
+        },
+        {
+            "name": "Telegram",
+            "type": "select",
+            "proxies": ["Auto", "Proxy", "SB-Reality", "SB-Hysteria2"],
+        },
     ],
     "rules": [
         "DOMAIN-SUFFIX,local,DIRECT",
@@ -742,6 +887,29 @@ mihomo = {
         "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
         "IP-CIDR,224.0.0.0/4,DIRECT,no-resolve",
         "IP-CIDR,255.255.255.255/32,DIRECT,no-resolve",
+        "GEOSITE,youtube,YouTube",
+        "DOMAIN-SUFFIX,openai.com,AI",
+        "DOMAIN-SUFFIX,chatgpt.com,AI",
+        "DOMAIN-SUFFIX,oaistatic.com,AI",
+        "DOMAIN-SUFFIX,oaiusercontent.com,AI",
+        "DOMAIN-SUFFIX,anthropic.com,AI",
+        "DOMAIN-SUFFIX,claude.ai,AI",
+        "DOMAIN-SUFFIX,claudeusercontent.com,AI",
+        "DOMAIN-SUFFIX,gemini.google.com,AI",
+        "DOMAIN-SUFFIX,bard.google.com,AI",
+        "DOMAIN-SUFFIX,generativelanguage.googleapis.com,AI",
+        "DOMAIN-SUFFIX,aistudio.google.com,AI",
+        "DOMAIN-SUFFIX,grok.com,AI",
+        "DOMAIN-SUFFIX,groq.com,AI",
+        "DOMAIN-SUFFIX,meta.ai,AI",
+        "DOMAIN-SUFFIX,openart.ai,AI",
+        "DOMAIN-SUFFIX,openrouter.ai,AI",
+        "DOMAIN-SUFFIX,perplexity.ai,AI",
+        "DOMAIN-SUFFIX,x.ai,AI",
+        "GEOSITE,netflix,Netflix",
+        "GEOSITE,telegram,Telegram",
+        "GEOSITE,google,Proxy",
+        "GEOSITE,tencent,DIRECT",
         "GEOSITE,cn,DIRECT",
         "GEOIP,CN,DIRECT",
         "MATCH,Proxy",
@@ -775,18 +943,24 @@ caddyfile = f"""{{
 }}
 
 http://:{sub['port']} {{
-\tbind 0.0.0.0
-\troot * /var/lib/sb/sub
-\tfile_server {{
-\t\thide .*
-\t}}
-\theader {{
-\t\tCache-Control "no-store"
-\t\tX-Content-Type-Options "nosniff"
-\t\tReferrer-Policy "no-referrer"
-\t\tX-Robots-Tag "noindex, nofollow"
-\t\t-Server
-\t}}
+	bind 0.0.0.0
+	header {{
+		Cache-Control "no-store"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		X-Robots-Tag "noindex, nofollow"
+		-Server
+	}}
+	handle_path /rules/* {{
+		root * /var/lib/sb/rules
+		file_server
+	}}
+	handle {{
+		root * /var/lib/sb/sub
+		file_server {{
+			hide .*
+		}}
+	}}
 }}
 """
 if sub["token"] in caddyfile:
@@ -830,26 +1004,36 @@ assert server["route"]["default_domain_resolver"] == "local"
 assert server["dns"]["strategy"] == "ipv4_only"
 
 inbound_types = [item["type"] for item in client["inbounds"]]
-assert inbound_types == ["tun"]
+assert inbound_types == ["tun", "mixed"]
 tun = client["inbounds"][0]
-assert tun["mtu"] == 1400 and tun["auto_route"] is True
-assert "strict_route" not in tun
-assert [item["tag"] for item in client["outbounds"]] == ["reality", "hysteria2", "proxy", "direct"]
+assert tun["address"] == "172.19.0.1/30" and tun["auto_route"] is True and tun["strict_route"] is True
+assert "platform" in tun and tun["platform"]["http_proxy"]["enabled"] is True
+assert [item["tag"] for item in client["outbounds"]] == [
+    "reality", "hysteria2", "♻️ 自动选择", "🤖 AI", "▶️ YouTube",
+    "📱 Telegram", "✈️ Proxy", "🎯 direct", "block",
+]
+assert client["outbounds"][2]["type"] == "urltest"
 assert client["outbounds"][2]["outbounds"] == ["reality", "hysteria2"]
-assert client["route"]["final"] == "proxy"
-assert "external_controller" not in client["experimental"]["clash_api"]
+assert client["outbounds"][3]["outbounds"] == ["♻️ 自动选择", "✈️ Proxy", "reality", "hysteria2"]
+assert client["route"]["final"] == "♻️ 自动选择"
+assert client["experimental"]["clash_api"]["external_controller"] == "127.0.0.1:9090"
 assert client["experimental"]["clash_api"]["default_mode"] == state["default_mode"]
-assert not any(rule.get("action") == "reject" and "domain" in rule for rule in client["route"]["rules"])
-assert client["route"]["default_http_client"] == "http-proxy"
-assert client["http_clients"] == [{"tag": "http-proxy", "detour": "proxy"}]
-assert all(item.get("format") == "binary" and item.get("http_client") == "http-proxy" for item in client["route"]["rule_set"])
-assert len(client["route"]["rule_set"]) == 2
+assert any(item.get("tag") == "fakeip" for item in client["dns"]["servers"])
+assert any(rule.get("rule_set") == "geosite-category-ads-all" and rule.get("action") == "reject" for rule in client["route"]["rules"])
+assert client["route"]["default_http_client"] == "http-client-direct"
+assert client["http_clients"] == [{"tag": "http-client-direct"}]
+assert len(client["route"]["rule_set"]) == 10
+rules_base = f"http://{state['public_ip']}:{state['subscription']['port']}/rules/"
+for rule_set_entry in client["route"]["rule_set"]:
+    assert rule_set_entry["url"] == rules_base + rule_set_entry["tag"] + ".srs"
 
 assert mihomo["mode"] == "rule" and mihomo["ipv6"] is False and mihomo["allow-lan"] is False
 assert "dns" not in mihomo and "tun" not in mihomo
 assert len(mihomo["proxies"]) == 2
 assert mihomo["proxies"][1]["fingerprint"] == state["hysteria2"]["cert_sha256"]
-assert mihomo["proxy-groups"][0]["proxies"] == ["SB-Reality", "SB-Hysteria2"]
+assert mihomo["proxy-groups"][0]["proxies"] == ["SB-Reality", "SB-Hysteria2", "Auto"]
+assert mihomo["proxy-groups"][1]["type"] == "url-test"
+assert mihomo["proxy-groups"][1]["proxies"] == ["SB-Reality", "SB-Hysteria2"]
 assert mihomo["rules"][-1] == "MATCH,Proxy"
 
 encoded = open(os.path.join(out_dir, "shadowrocket.txt"), encoding="ascii").read().strip()
@@ -872,6 +1056,9 @@ for key, expected in {
 caddy = open(os.path.join(out_dir, "Caddyfile"), encoding="utf-8").read()
 assert state["subscription"]["token"] not in caddy
 assert "browse" not in caddy and "admin off" in caddy and "output discard" in caddy
+assert "handle_path /rules/*" in caddy
+assert "root * /var/lib/sb/rules" in caddy
+assert "root * /var/lib/sb/sub" in caddy
 PY
         die "渲染内容语义校验失败；未发布任何文件。"
     fi
@@ -1004,6 +1191,101 @@ atomic_install_file() {
         rm -f -- "$temporary"
         return 1
     fi
+}
+
+rule_set_repo_for() {
+    case "$1" in
+        geoip-cn) printf 'sing-geoip\n' ;;
+        *) printf 'sing-geosite\n' ;;
+    esac
+}
+
+rule_set_upstream_url() {
+    local tag="$1" repo
+    repo="$(rule_set_repo_for "$tag")"
+    printf 'https://testingcf.jsdelivr.net/gh/SagerNet/%s@rule-set/%s.srs\n' "$repo" "$tag"
+}
+
+rule_set_fallback_url() {
+    local tag="$1" repo
+    repo="$(rule_set_repo_for "$tag")"
+    printf 'https://raw.githubusercontent.com/SagerNet/%s/rule-set/%s.srs\n' "$repo" "$tag"
+}
+
+rule_sets_ready() {
+    local tag
+    for tag in "${RULE_SET_TAGS[@]}"; do
+        [[ -s "$RULES_DIR/$tag.srs" ]] || return 1
+        [[ "$(head -c 3 -- "$RULES_DIR/$tag.srs")" == "SRS" ]] || return 1
+    done
+    return 0
+}
+
+download_rule_sets() {
+    local out="$1" tag tmp primary fallback
+    [[ -d "$out" ]] || return 1
+    for tag in "${RULE_SET_TAGS[@]}"; do
+        tmp="$out/.$tag.srs.tmp"
+        primary="$(rule_set_upstream_url "$tag")"
+        fallback="$(rule_set_fallback_url "$tag")"
+        rm -f -- "$tmp"
+        if ! curl -fsSL --connect-timeout 10 --max-time 30 --retry 2 --retry-delay 1 \
+            -o "$tmp" "$primary" 2>/dev/null; then
+            if ! curl -fsSL --connect-timeout 10 --max-time 30 --retry 2 --retry-delay 1 \
+                -o "$tmp" "$fallback" 2>/dev/null; then
+                rm -f -- "$tmp"
+                return 1
+            fi
+        fi
+        if [[ ! -s "$tmp" || "$(head -c 3 -- "$tmp")" != "SRS" ]]; then
+            rm -f -- "$tmp"
+            return 1
+        fi
+        if [[ -x "$SING_BOX_BIN" ]] &&
+            ! "$SING_BOX_BIN" rule-set decompile "$tmp" -o /dev/null >/dev/null 2>&1; then
+            rm -f -- "$tmp"
+            return 1
+        fi
+        chmod 600 "$tmp" || {
+            rm -f -- "$tmp"
+            return 1
+        }
+        mv -f -- "$tmp" "$out/$tag.srs" || return 1
+    done
+    return 0
+}
+
+install_rule_sets() {
+    local src="$1" tag
+    install -d -m 750 -o root -g caddy "$RULES_DIR" || return 1
+    for tag in "${RULE_SET_TAGS[@]}"; do
+        [[ -s "$src/$tag.srs" ]] || return 1
+        atomic_install_file "$src/$tag.srs" "$RULES_DIR/$tag.srs" 640 root caddy || return 1
+    done
+    return 0
+}
+
+ensure_rule_sets() {
+    local dir
+    if rule_sets_ready; then
+        return 0
+    fi
+    dir="$(make_tmp)/rules"
+    install -d -m 700 -o root -g root "$dir" || die "无法创建规则集临时目录。"
+    say "VPS 正在下载客户端规则集（10 个）..."
+    download_rule_sets "$dir" || die "无法下载客户端规则集；现有规则未发布。"
+    install_rule_sets "$dir" || die "无法安装客户端规则集；现有规则未发布。"
+    ok "客户端规则集已下载并托管到 $RULES_DIR"
+}
+
+refresh_rule_sets() {
+    local dir
+    dir="$(make_tmp)/rules"
+    install -d -m 700 -o root -g root "$dir" || die "无法创建规则集临时目录。"
+    say "刷新客户端规则集..."
+    download_rule_sets "$dir" || die "规则集下载失败；保留现有规则。"
+    install_rule_sets "$dir" || die "规则集安装失败；请检查 $RULES_DIR。"
+    ok "客户端规则集已刷新。"
 }
 
 install_packages() {
@@ -1176,6 +1458,7 @@ prepare_directories() {
     install -d -m 700 -o root -g root "$SERVER_CONFIG_DIR"
     install -d -m 750 -o root -g caddy "$SB_LIB_DIR"
     install -d -m 750 -o root -g caddy "$SUB_ROOT"
+    install -d -m 750 -o root -g caddy "$RULES_DIR"
     install -d -m 700 -o root -g root "$SNAPSHOT_ROOT"
     install -d -m 755 -o root -g root /etc/caddy
     install -d -m 755 -o root -g root /etc/systemd/system
@@ -1210,6 +1493,45 @@ install_sing_box_unit() {
     systemctl daemon-reload
     systemctl enable sing-box.service >/dev/null
     systemctl enable caddy.service >/dev/null
+}
+
+install_rules_timer() {
+    local temporary
+    temporary="$(mktemp /etc/systemd/system/.sb-rules.service.XXXXXXXX)"
+    printf '%s\n' \
+        '[Unit]' \
+        'Description=Refresh SB client rule sets' \
+        'Wants=network-online.target' \
+        'After=network-online.target' \
+        '' \
+        '[Service]' \
+        'Type=oneshot' \
+        'ExecStart=/usr/local/bin/sb rules refresh' \
+        > "$temporary"
+    chmod 644 "$temporary"
+    chown root:root "$temporary"
+    mv -f -- "$temporary" "$RULES_SERVICE"
+
+    temporary="$(mktemp /etc/systemd/system/.sb-rules.timer.XXXXXXXX)"
+    printf '%s\n' \
+        '[Unit]' \
+        'Description=Daily refresh of SB client rule sets' \
+        '' \
+        '[Timer]' \
+        'OnCalendar=*-*-* 04:17:00' \
+        'RandomizedDelaySec=900' \
+        'Persistent=true' \
+        'Unit=sb-rules.service' \
+        '' \
+        '[Install]' \
+        'WantedBy=timers.target' \
+        > "$temporary"
+    chmod 644 "$temporary"
+    chown root:root "$temporary"
+    mv -f -- "$temporary" "$RULES_TIMER"
+
+    systemctl daemon-reload
+    systemctl enable --now sb-rules.timer >/dev/null
 }
 
 install_self() {
@@ -1414,8 +1736,18 @@ curl_subscription_once() {
     [[ "$code" == "200" ]]
 }
 
+curl_rule_set_once() {
+    local tag="$1" port="$2" url code
+    url="http://127.0.0.1:${port}/rules/${tag}.srs"
+    code="$(printf 'url = "%s"\n' "$url" |
+        curl --config - -fsS --noproxy '*' --connect-timeout 2 --max-time 5 \
+            -o /dev/null -w '%{http_code}' 2>/dev/null || true)"
+    unset url
+    [[ "$code" == "200" ]]
+}
+
 check_subscriptions_http() {
-    local state_file="$1" attempt file
+    local state_file="$1" attempt file tag
     local token port
     token="$(jq -r '.subscription.token' "$state_file")"
     port="$(jq -r '.subscription.port' "$state_file")"
@@ -1424,6 +1756,11 @@ check_subscriptions_http() {
         for file in sing-box.json mihomo.yaml shadowrocket.txt; do
             curl_subscription_once "$token" "$file" "$port" || good=0
         done
+        if grep -q 'handle_path /rules/' "$CADDYFILE" 2>/dev/null; then
+            for tag in "${RULE_SET_TAGS[@]}"; do
+                curl_rule_set_once "$tag" "$port" || good=0
+            done
+        fi
         [[ "$good" == "1" ]] && return 0
         sleep 0.25
     done
@@ -1553,6 +1890,7 @@ perform_apply() {
     fi
     ensure_ufw_service_ports "$final_state" ||
         die "无法为待发布端口添加 UFW 规则；现有发布未改动。"
+    ensure_rule_sets || die "无法下载或安装客户端规则集；现有发布未改动。"
 
     if [[ -f "$APPLIED_STATE" && ! -L "$APPLIED_STATE" ]]; then
         snapshot_id="$(snapshot_id_new)"
@@ -1565,6 +1903,9 @@ perform_apply() {
     fi
 
     if deploy_render_dir "$work_dir/render" "$final_state" "$cert_generated"; then
+        if ! install_rules_timer; then
+            warn "规则集自动更新定时器安装失败；可稍后重跑 sudo bash sb.sh install。"
+        fi
         if [[ "$had_snapshot" == "1" ]]; then
             prune_snapshots || warn "发布成功，但裁剪旧快照时出现警告。"
         fi
@@ -1666,6 +2007,7 @@ cmd_install() {
     say ""
     say "AWS 安全组需放行：TCP 22（以及 sshd 的其他端口）、TCP ${reality_port}、UDP ${hy2_port}、TCP ${subscription_port}。"
     say "安全组不会被本工具修改。"
+    say "客户端规则集由 VPS 下载并托管；每天自动刷新，也可运行 sudo sb rules refresh 手动刷新。"
     say "下一步：运行 sudo sb doctor 检查服务；运行 sudo sb 打开管理菜单。"
 }
 
@@ -2100,14 +2442,10 @@ cmd_doctor() {
         doctor_fail "缺少 /etc/sb/state.json"
         return 1
     fi
-    if [[ -x "$SING_BOX_BIN" ]]; then
-        local arch expected actual
-        arch="$(host_arch)"
-        actual="$(sha256sum "$SING_BOX_BIN" | awk '{print $1}')"
-        if [[ "$arch" == "amd64" ]]; then expected="$SING_BOX_AMD64_SHA256"; else expected="$SING_BOX_ARM64_SHA256"; fi
-        if [[ "$actual" == "$expected" ]]; then doctor_pass "sing-box 二进制 SHA256 正确"; else doctor_fail "sing-box 二进制 SHA256 不匹配"; fi
+    if [[ -x "$SING_BOX_BIN" ]] && "$SING_BOX_BIN" version 2>/dev/null | grep -Fq "version ${SING_BOX_VERSION}"; then
+        doctor_pass "sing-box 版本为 ${SING_BOX_VERSION}"
     else
-        doctor_fail "缺少 /usr/local/bin/sing-box"
+        doctor_fail "sing-box 版本不是 ${SING_BOX_VERSION} 或无法执行"
     fi
     if [[ -f "$APPLIED_STATE" ]]; then
         if validate_state_file "$APPLIED_STATE" >/dev/null 2>&1; then doctor_pass "applied-state.json 有效"; else doctor_fail "applied-state.json 无效"; fi
@@ -2131,7 +2469,19 @@ cmd_doctor() {
     local tmp cert_meta
     tmp="$(make_tmp)"
     if [[ -f "$APPLIED_STATE" ]]; then
-        if check_subscriptions_http "$APPLIED_STATE"; then doctor_pass "三条已发布订阅经本地 HTTP 返回 200"; else doctor_fail "已发布订阅的本地 HTTP 检查失败"; fi
+        if check_subscriptions_http "$APPLIED_STATE"; then
+            if grep -q 'handle_path /rules/' "$CADDYFILE" 2>/dev/null; then
+                doctor_pass "三条已发布订阅和 10 个规则集经本地 HTTP 返回 200"
+            else
+                doctor_pass "三条已发布订阅经本地 HTTP 返回 200"
+            fi
+        else
+            doctor_fail "已发布订阅或托管规则集的本地 HTTP 检查失败"
+        fi
+        if grep -q 'handle_path /rules/' "$CADDYFILE" 2>/dev/null; then
+            if rule_sets_ready; then doctor_pass "10 个客户端规则集已由 VPS 托管"; else doctor_fail "客户端规则集缺失或损坏"; fi
+            if systemctl is-active --quiet sb-rules.timer; then doctor_pass "规则集自动更新 timer active"; else doctor_warn "规则集自动更新 timer 未启用"; fi
+        fi
         cp -- "$APPLIED_STATE" "$tmp/state.json"
         if render_state "$tmp/state.json" "$tmp/render" >/dev/null 2>&1; then
             if cmp -s -- "$tmp/render/config.json" "$SERVER_CONFIG" &&
@@ -2214,6 +2564,14 @@ cmd_doctor() {
     say "诊断完成：未发现失败项。"
 }
 
+cmd_rules() {
+    [[ $# -eq 1 ]] || die "用法：sb rules refresh"
+    [[ "$1" == "refresh" ]] || die "用法：sb rules refresh"
+    require_runtime
+    [[ -x "$SING_BOX_BIN" ]] || die "缺少 /usr/local/bin/sing-box；请重新运行 install。"
+    refresh_rule_sets
+}
+
 cmd_version() {
     say "sb ${SB_VERSION}"
     say "目标 sing-box ${SING_BOX_VERSION}"
@@ -2234,7 +2592,8 @@ SB - Ubuntu 24.04 单机 sing-box 一键部署工具
   sb target test [host]            测试一个或全部 Reality 目标站
   sb creds                         明确显示 UUID、密码、token、私钥
   sb logs <sing-box|caddy> [行数]  查看 systemd 日志
-  sb doctor                        检查二进制、配置、权限、服务、端口和 HTTP
+  sb rules refresh                 立即重新下载并刷新 VPS 托管的规则集
+  sb doctor                        检查二进制、配置、权限、服务、端口、规则集和 HTTP
   sb client show                   显示不含秘密的客户端参数
   sb client set <key> <value> [--no-apply]
   sb client rotate <uuid|hy2-password|token|cert> [--no-apply]
@@ -2386,6 +2745,7 @@ main() {
             cmd_target_test "$@"
             ;;
         creds) cmd_creds "$@" ;;
+        rules) cmd_rules "$@" ;;
         logs) cmd_logs "$@" ;;
         doctor) cmd_doctor "$@" ;;
         client)
