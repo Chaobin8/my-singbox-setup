@@ -63,7 +63,17 @@ https://testingcf.jsdelivr.net/gh/Chaobin8/my-singbox-setup@main/sb.sh
 
 SFA 使用 2 个 MetaCubeX 规则集（`geosite-cn`、`geoip-cn`），显式处理 Google/Telegram，启用 fake-IP、DNS 分流和 QUIC 拒绝。`✈️ Proxy` 默认选择 `hysteria2`，`reality` 和 `✈️ 自动选择` 仍可手动切换。
 
-FlClash 只保留 `Proxy`、`Auto` 两组，规则按同一模式精简；它的 DNS 和 TUN 由 FlClash App 管理。`Proxy` 默认选择 `SB-Hysteria2`。
+FlClash 只保留 `Proxy`、`Auto` 两组，规则按同一模式精简；`Proxy` 默认选择 `SB-Hysteria2`。TUN 仍由 FlClash App 管理，DNS 已写入 `mihomo.yaml`。
+
+FlClash 客户端还需设置：
+
+- DNS 覆写：保持为空，否则会覆盖订阅里的 DNS；
+- DNS 劫持：开启，否则 TUN 不一定使用订阅 DNS；
+- MTU：改为 `1360`（当前 App 的 9000 太大）；
+- TCP 拥塞控制：有 `bbr` 就选 `bbr` 测试，没有就保持 `cubic`；
+- IPv6：关闭。
+
+FlClash 的 DNS 使用 fake-IP；国内域名走本地 DNS，海外域名回退到经 `Proxy` 的 DoH。
 
 自动选择按延迟选择节点，可能选到 Reality，不建议用于大文件下载。如果客户端之前缓存过 Auto/Reality 选择，更新后先手动点一次 Hysteria2，或清除订阅缓存。
 

@@ -8,7 +8,7 @@
 set -Eeuo pipefail
 umask 077
 
-readonly SB_VERSION="1.1.3"
+readonly SB_VERSION="1.1.4"
 readonly SB_SCRIPT_UPDATE_URL_DEFAULT="https://raw.githubusercontent.com/Chaobin8/my-singbox-setup/main/sb.sh"
 readonly SB_SCRIPT_UPDATE_FALLBACK_DEFAULT="https://testingcf.jsdelivr.net/gh/Chaobin8/my-singbox-setup@main/sb.sh"
 readonly SING_BOX_VERSION="1.14.11"
@@ -837,6 +837,36 @@ mihomo = {
             "skip-cert-verify": False,
         },
     ],
+    "dns": {
+        "enable": True,
+        "listen": "0.0.0.0:1053",
+        "ipv6": False,
+        "enhanced-mode": "fake-ip",
+        "fake-ip-range": "198.18.0.1/16",
+        "fake-ip-filter": [
+            "*.lan",
+            "*.local",
+            "localhost",
+            "localhost.ptlogin2.qq.com",
+            "market.xiaomi.com",
+            "*.msftconnecttest.com",
+            "*.msftncsi.com",
+            "*.ntp.org",
+            "time.apple.com",
+            "time.windows.com",
+            "ntp.aliyun.com",
+            "ntp.tencent.com",
+        ],
+        "default-nameserver": ["223.5.5.5", "119.29.29.29"],
+        "nameserver": ["223.5.5.5", "119.29.29.29"],
+        "fallback": [
+            "https://8.8.8.8/dns-query#Proxy",
+            "https://1.1.1.1/dns-query#Proxy",
+        ],
+        "fallback-filter": {"geoip": True, "geoip-code": "CN"},
+        "proxy-server-nameserver": ["223.5.5.5", "119.29.29.29"],
+        "direct-nameserver": ["223.5.5.5", "119.29.29.29"],
+    },
     "proxy-groups": [
         {
             "name": "Proxy",
@@ -983,7 +1013,15 @@ for rule_set_entry in client["route"]["rule_set"]:
     assert rule_set_entry["url"] == rules_base + rule_set_entry["tag"] + ".srs"
 
 assert mihomo["mode"] == "rule" and mihomo["ipv6"] is False and mihomo["allow-lan"] is False
-assert "dns" not in mihomo and "tun" not in mihomo
+assert "tun" not in mihomo
+assert mihomo["dns"]["enable"] is True
+assert mihomo["dns"]["enhanced-mode"] == "fake-ip"
+assert mihomo["dns"]["ipv6"] is False
+assert mihomo["dns"]["fallback"] == [
+    "https://8.8.8.8/dns-query#Proxy",
+    "https://1.1.1.1/dns-query#Proxy",
+]
+assert mihomo["dns"]["fallback-filter"] == {"geoip": True, "geoip-code": "CN"}
 assert len(mihomo["proxies"]) == 2
 assert mihomo["proxies"][1]["fingerprint"] == state["hysteria2"]["cert_sha256"]
 assert [item["name"] for item in mihomo["proxy-groups"]] == ["Proxy", "Auto"]
