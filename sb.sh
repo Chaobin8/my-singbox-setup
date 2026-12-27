@@ -8,7 +8,7 @@
 set -Eeuo pipefail
 umask 077
 
-readonly SB_VERSION="1.1.7"
+readonly SB_VERSION="1.1.8"
 readonly SB_SCRIPT_UPDATE_URL_DEFAULT="https://raw.githubusercontent.com/Chaobin8/my-singbox-setup/main/sb.sh"
 readonly SB_SCRIPT_UPDATE_FALLBACK_DEFAULT="https://testingcf.jsdelivr.net/gh/Chaobin8/my-singbox-setup@main/sb.sh"
 readonly SING_BOX_VERSION="1.14.11"
@@ -41,17 +41,18 @@ RULE_SET_TAGS=(
 )
 readonly RULE_SET_TAGS
 
-SB_TMP_DIRS=()
+SB_TMP_ROOT="$(mktemp -d /tmp/sb.XXXXXXXX)"
+chmod 700 "$SB_TMP_ROOT"
+SB_LOCK_FILE="/run/lock/sb.lock"
 
 cleanup() {
-    local dir
-    for dir in "${SB_TMP_DIRS[@]:-}"; do
-        case "$dir" in
-            /tmp/sb.*|/var/backups/sb/.txn.*)
-                [[ -d "$dir" && ! -L "$dir" ]] && rm -rf -- "$dir"
-                ;;
-        esac
-    done
+    local root="${SB_TMP_ROOT:-}"
+    case "$root" in
+        /tmp/sb.*)
+            [[ -n "$root" && -d "$root" && ! -L "$root" ]] &&
+                rm -rf -- "$root"
+            ;;
+    esac
 }
 trap cleanup EXIT
 
@@ -60,11 +61,30 @@ ok() { printf '[ OK ] %s\n' "$*"; }
 warn() { printf '[WARN] %s\n' "$*" >&2; }
 die() { printf '[ERROR] %s\n' "$*" >&2; exit 1; }
 
+# Serialize mutating operations. A child spawned by `sb sync` inherits the
+# marker and must not try to acquire the same lock again.
+with_lock() {
+    if [[ "${SB_LOCK_HELD:-0}" == "1" ]]; then
+        "$@"
+        return
+    fi
+    (
+        command -v flock >/dev/null 2>&1 ||
+            { printf '[ERROR] 缺少 flock 命令。\n' >&2; exit 1; }
+        exec 9>"$SB_LOCK_FILE" ||
+            { printf '[ERROR] 无法打开锁文件 %s。\n' "$SB_LOCK_FILE" >&2; exit 1; }
+        flock -w 60 9 ||
+            { printf '[ERROR] 另一个 SB 操作仍在运行，等待锁超时。\n' >&2; exit 1; }
+        export SB_LOCK_HELD=1
+        "$@"
+    )
+}
+
 make_tmp() {
     local dir
-    dir="$(mktemp -d /tmp/sb.XXXXXXXX)"
+    dir="$(mktemp -d "$SB_TMP_ROOT/work.XXXXXXXX")" ||
+        die "无法创建临时目录。"
     chmod 700 "$dir"
-    SB_TMP_DIRS+=("$dir")
     printf '%s\n' "$dir"
 }
 
@@ -1258,9 +1278,9 @@ download_rule_sets() {
         primary="$(rule_set_upstream_url "$tag")"
         fallback="$(rule_set_fallback_url "$tag")"
         rm -f -- "$tmp"
-        if ! curl -fsSL --connect-timeout 10 --max-time 30 --retry 2 --retry-delay 1 \
+        if ! curl -fsSL --connect-timeout 10 --max-time 30 --retry 2 --retry-delay 1 --retry-all-errors \
             -o "$tmp" "$primary" 2>/dev/null; then
-            if ! curl -fsSL --connect-timeout 10 --max-time 30 --retry 2 --retry-delay 1 \
+            if ! curl -fsSL --connect-timeout 10 --max-time 30 --retry 2 --retry-delay 1 --retry-all-errors \
                 -o "$tmp" "$fallback" 2>/dev/null; then
                 rm -f -- "$tmp"
                 return 1
@@ -1395,7 +1415,9 @@ install_sing_box_binary() {
     temp="$(make_tmp)"
     archive="$temp/sing-box.tar.gz"
     say "下载官方 sing-box ${SING_BOX_VERSION}（${arch}）..."
-    curl -fL --retry 3 --retry-delay 2 --connect-timeout 10 -o "$archive" "$url" ||
+    curl -fL --retry 3 --retry-delay 2 --retry-all-errors \
+        --connect-timeout 10 --max-time 300 --speed-limit 1024 --speed-time 30 \
+        -o "$archive" "$url" ||
         die "下载 sing-box 官方发布包失败。"
     actual="$(sha256sum "$archive" | awk '{print $1}')"
     [[ "$actual" == "$expected" ]] || die "sing-box 发布包 SHA256 不匹配，拒绝安装。"
@@ -2674,9 +2696,9 @@ cmd_sync() {
     tmp="$(make_tmp)/sb.sh"
     primary="${SB_SCRIPT_UPDATE_URL:-$SB_SCRIPT_UPDATE_URL_DEFAULT}"
     fallback="${SB_SCRIPT_UPDATE_FALLBACK_URL:-$SB_SCRIPT_UPDATE_FALLBACK_DEFAULT}"
-    if ! curl -fsSL --connect-timeout 10 --max-time 60 --retry 2 --retry-delay 1 \
+    if ! curl -fsSL --connect-timeout 10 --max-time 60 --retry 2 --retry-delay 1 --retry-all-errors \
         -o "$tmp" "$primary" 2>/dev/null; then
-        curl -fsSL --connect-timeout 10 --max-time 60 --retry 2 --retry-delay 1 \
+        curl -fsSL --connect-timeout 10 --max-time 60 --retry 2 --retry-delay 1 --retry-all-errors \
             -o "$tmp" "$fallback" 2>/dev/null ||
             die "无法下载最新 sb.sh；当前脚本和订阅未变更。"
     fi
@@ -2747,11 +2769,11 @@ menu_publish() {
         say "  0) 返回"
         read -r -p "选择: " choice || return 0
         case "$choice" in
-            1) perform_apply 0 || true ;;
+            1) with_lock cmd_apply || true ;;
             2) cmd_rollback_list || true ;;
             3)
                 read -r -p "快照名称: " snapshot || return 0
-                if [[ -n "$snapshot" ]]; then cmd_rollback "$snapshot" || true; fi
+                if [[ -n "$snapshot" ]]; then with_lock cmd_rollback "$snapshot" || true; fi
                 ;;
             0) return 0 ;;
             *) warn "无效选择。" ;;
@@ -2782,7 +2804,7 @@ menu_credentials() {
                 esac
                 read -r -p "将修改 state 并立即发布；继续？[y/N] " confirm || return 0
                 if [[ "${confirm,,}" == "y" || "${confirm,,}" == "yes" ]]; then
-                    cmd_client_rotate "$kind" || true
+                    with_lock cmd_client_rotate "$kind" || true
                 fi
                 ;;
             0) return 0 ;;
@@ -2837,7 +2859,7 @@ menu_ports() {
                 fi
                 read -r -p "确认修改并立即发布？[y/N] " confirm || return 0
                 if [[ "${confirm,,}" == "y" || "${confirm,,}" == "yes" ]]; then
-                    if cmd_client_set "$key" "$port"; then
+                    if with_lock cmd_client_set "$key" "$port"; then
                         if [[ "$key" == "subscription-port" ]]; then
                             say "订阅端口已修改；请用菜单 3 查看新的订阅链接。"
                         else
@@ -2856,7 +2878,7 @@ menu_restart_singbox() {
     local confirm
     read -r -p "重启 sing-box 会短暂中断代理；继续？[y/N] " confirm || return 0
     if [[ "${confirm,,}" == "y" || "${confirm,,}" == "yes" ]]; then
-        cmd_restart || true
+        with_lock cmd_restart || true
     fi
 }
 
@@ -2904,8 +2926,8 @@ show_menu() {
                     3) cmd_doctor || true ;;
                 esac
                 ;;
-            8) cmd_rules refresh || true ;;
-            9) cmd_apply || true ;;
+            8) with_lock cmd_rules refresh || true ;;
+            9) with_lock cmd_apply || true ;;
             10) menu_ports ;;
             11) menu_restart_singbox ;;
             12) cmd_help ;;
@@ -2926,11 +2948,11 @@ main() {
                 cmd_help
             fi
             ;;
-        install) cmd_install "$@" ;;
-        apply) cmd_apply "$@" ;;
-        rollback) cmd_rollback "$@" ;;
+        install) with_lock cmd_install "$@" ;;
+        apply) with_lock cmd_apply "$@" ;;
+        rollback) with_lock cmd_rollback "$@" ;;
         status) cmd_status "$@" ;;
-        restart) cmd_restart "$@" ;;
+        restart) with_lock cmd_restart "$@" ;;
         links) cmd_links "$@" ;;
         target)
             [[ "${1:-}" == "test" ]] || die "用法：sb target test [host]"
@@ -2938,18 +2960,18 @@ main() {
             cmd_target_test "$@"
             ;;
         creds) cmd_creds "$@" ;;
-        rules) cmd_rules "$@" ;;
-        sync|update) cmd_sync "$@" ;;
+        rules) with_lock cmd_rules "$@" ;;
+        sync|update) with_lock cmd_sync "$@" ;;
         logs) cmd_logs "$@" ;;
         doctor) cmd_doctor "$@" ;;
-        uninstall) cmd_uninstall "$@" ;;
+        uninstall) with_lock cmd_uninstall "$@" ;;
         client)
             local action="${1:-}"
             [[ $# -gt 0 ]] && shift
             case "$action" in
                 show) cmd_client_show "$@" ;;
-                set) cmd_client_set "$@" ;;
-                rotate) cmd_client_rotate "$@" ;;
+                set) with_lock cmd_client_set "$@" ;;
+                rotate) with_lock cmd_client_rotate "$@" ;;
                 *) die "用法：sb client <show|set|rotate> ..." ;;
             esac
             ;;
