@@ -8,7 +8,7 @@
 set -Eeuo pipefail
 umask 077
 
-readonly SB_VERSION="1.1.2"
+readonly SB_VERSION="1.1.3"
 readonly SB_SCRIPT_UPDATE_URL_DEFAULT="https://raw.githubusercontent.com/Chaobin8/my-singbox-setup/main/sb.sh"
 readonly SB_SCRIPT_UPDATE_FALLBACK_DEFAULT="https://testingcf.jsdelivr.net/gh/Chaobin8/my-singbox-setup@main/sb.sh"
 readonly SING_BOX_VERSION="1.14.11"
@@ -2686,7 +2686,7 @@ SB - Ubuntu 24.04 单机 sing-box 一键部署工具
 用法：
   sb                               打开 10 项管理菜单
   sudo bash sb.sh install          首次安装；也可安全重跑以恢复未完成安装
-  sb apply                         校验、快照、发布并验证当前 state
+  sb apply                         本地重新生成客户端配置并发布
   sb rollback [快照]               恢复指定快照；省略名称时使用最新快照
   sb rollback --list               列出最近快照
   sb status                        查看服务、端口和待发布状态
@@ -2695,7 +2695,7 @@ SB - Ubuntu 24.04 单机 sing-box 一键部署工具
   sb creds                         明确显示 UUID、密码、token、私钥
   sb logs <sing-box|caddy> [行数]  查看 systemd 日志
   sb rules refresh                 更新分流模式（刷新规则集）
-  sb sync                          同步 GitHub 最新 sb.sh 并更新订阅
+  sb sync                          从 GitHub 同步最新 sb.sh（高级自更新）
   sb doctor                        检查二进制、配置、权限、服务、端口、规则集和 HTTP
   sb uninstall [--yes]             一键卸载 SB 生成的服务、配置和订阅
   sb client show                   显示不含秘密的客户端参数
@@ -2795,7 +2795,7 @@ show_menu() {
         say "  6) 凭据与安全"
         say "  7) 日志与诊断"
         say "  8) 更新分流模式（刷新规则集）"
-        say "  9) 更新订阅链接（同步脚本并重新生成）"
+        say "  9) 重新生成客户端配置（本地）"
         say " 10) 帮助"
         say "  0) 退出"
         read -r -p "选择: " choice || return 0
@@ -2823,7 +2823,7 @@ show_menu() {
                 esac
                 ;;
             8) cmd_rules refresh || true ;;
-            9) cmd_sync || true ;;
+            9) cmd_apply || true ;;
             10) cmd_help ;;
             0) return 0 ;;
             *) warn "无效选择。" ;;

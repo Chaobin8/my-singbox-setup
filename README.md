@@ -35,10 +35,10 @@ https://testingcf.jsdelivr.net/gh/Chaobin8/my-singbox-setup@main/sb.sh
 
 | 用途 | 命令 |
 |---|---|
-| 重新生成配置和订阅 | `sudo sb apply` |
+| 重新生成客户端配置（本地） | `sudo sb apply` |
 | 查看订阅地址 | `sudo sb links` |
 | 更新分流模式（刷新规则集） | `sudo sb rules refresh` |
-| 更新订阅链接（同步 GitHub 脚本并重新生成） | `sudo sb sync` |
+| 从 GitHub 同步最新 sb.sh（可选） | `sudo sb sync` |
 | 一键卸载 | `sudo sb uninstall` |
 | 卸载不二次确认 | `sudo sb uninstall --yes` |
 | 查看状态 | `sudo sb status` |
@@ -47,9 +47,13 @@ https://testingcf.jsdelivr.net/gh/Chaobin8/my-singbox-setup@main/sb.sh
 
 `sudo sb links` 会显示包含 token 的订阅链接，不要公开分享。
 
-`sudo sb` 打开 10 项菜单，菜单里的 **8) 更新分流模式** 和 **9) 更新订阅链接** 对应上面两个命令。
+`sudo sb` 打开 10 项菜单，菜单里的 **8) 更新分流模式** 和 **9) 重新生成客户端配置** 对应上面两个命令。
 
-更新分流模式只刷新 SFA 的 2 个 MetaCubeX 规则文件；FlClash 的 CN/GeoIP 数据由 App 内置规则提供。更新订阅链接会从 GitHub 拉取最新 `sb.sh`，重新安装并生成订阅；**token 和订阅地址不变，客户端刷新订阅即可**。改动需要先推送到 GitHub 的 `main` 分支，菜单里的更新才会拿到新版本。更新分流模式后，SFA 可能还需要刷新订阅或清理规则缓存，才会立刻拿到新规则。
+**9) 重新生成客户端配置**只使用当前 VPS 已安装的 `sb.sh` 和 `/etc/sb/state.json`，重新生成并发布客户端配置，不连接 GitHub；token 和订阅地址不变，客户端刷新订阅即可。
+
+更新分流模式只刷新 SFA 的 2 个 MetaCubeX 规则文件；FlClash 的 CN/GeoIP 数据由 App 内置规则提供。更新分流模式后，SFA 可能还需要刷新订阅或清理规则缓存，才会立刻拿到新规则。
+
+如果确实要更新 `sb.sh` 代码本身，先上传新版并运行 `install`，或者单独执行 `sudo sb sync`；`sync` 才会访问 GitHub。
 
 ## 订阅
 
