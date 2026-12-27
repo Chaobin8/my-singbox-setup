@@ -8,7 +8,7 @@
 set -Eeuo pipefail
 umask 077
 
-readonly SB_VERSION="1.1.6"
+readonly SB_VERSION="1.1.7"
 readonly SB_SCRIPT_UPDATE_URL_DEFAULT="https://raw.githubusercontent.com/Chaobin8/my-singbox-setup/main/sb.sh"
 readonly SB_SCRIPT_UPDATE_FALLBACK_DEFAULT="https://testingcf.jsdelivr.net/gh/Chaobin8/my-singbox-setup@main/sb.sh"
 readonly SING_BOX_VERSION="1.14.11"
@@ -2133,6 +2133,18 @@ cmd_status() {
     fi
 }
 
+cmd_restart() {
+    [[ $# -eq 0 ]] || die "用法：sb restart"
+    require_runtime
+    [[ -x "$SING_BOX_BIN" ]] || die "缺少 /usr/local/bin/sing-box；请重新运行 install。"
+    [[ -f "$SERVER_CONFIG" && ! -L "$SERVER_CONFIG" ]] || die "缺少服务端配置；未重启 sing-box。"
+    "$SING_BOX_BIN" check -c "$SERVER_CONFIG" >/dev/null 2>&1 ||
+        die "服务端配置校验失败；未重启 sing-box。"
+    systemctl restart sing-box.service || die "重启 sing-box 失败。"
+    wait_service_active sing-box.service || die "sing-box 重启后未运行。"
+    ok "sing-box 已重启。"
+}
+
 cmd_links() {
     [[ $# -eq 0 ]] || die "用法：sb links"
     require_state
@@ -2690,12 +2702,13 @@ cmd_help() {
 SB - Ubuntu 24.04 单机 sing-box 一键部署工具
 
 用法：
-  sb                               打开 11 项管理菜单
+  sb                               打开 12 项管理菜单
   sudo bash sb.sh install          首次安装；也可安全重跑以恢复未完成安装
   sb apply                         本地重新生成客户端配置并发布
   sb rollback [快照]               恢复指定快照；省略名称时使用最新快照
   sb rollback --list               列出最近快照
   sb status                        查看服务、端口和待发布状态
+  sb restart                       校验配置并重启 sing-box 服务
   sb links                         显示三条含 token 的订阅链接
   sb target test [host]            测试一个或全部 Reality 目标站
   sb creds                         明确显示 UUID、密码、token、私钥
@@ -2839,6 +2852,14 @@ menu_ports() {
     done
 }
 
+menu_restart_singbox() {
+    local confirm
+    read -r -p "重启 sing-box 会短暂中断代理；继续？[y/N] " confirm || return 0
+    if [[ "${confirm,,}" == "y" || "${confirm,,}" == "yes" ]]; then
+        cmd_restart || true
+    fi
+}
+
 show_menu() {
     require_runtime
     require_state
@@ -2856,7 +2877,8 @@ show_menu() {
         say "  8) 更新分流模式（刷新规则集）"
         say "  9) 重新生成客户端配置（本地）"
         say " 10) 修改端口"
-        say " 11) 帮助"
+        say " 11) 重启 sing-box 内核"
+        say " 12) 帮助"
         say "  0) 退出"
         read -r -p "选择: " choice || return 0
         case "$choice" in
@@ -2885,7 +2907,8 @@ show_menu() {
             8) cmd_rules refresh || true ;;
             9) cmd_apply || true ;;
             10) menu_ports ;;
-            11) cmd_help ;;
+            11) menu_restart_singbox ;;
+            12) cmd_help ;;
             0) return 0 ;;
             *) warn "无效选择。" ;;
         esac
@@ -2907,6 +2930,7 @@ main() {
         apply) cmd_apply "$@" ;;
         rollback) cmd_rollback "$@" ;;
         status) cmd_status "$@" ;;
+        restart) cmd_restart "$@" ;;
         links) cmd_links "$@" ;;
         target)
             [[ "${1:-}" == "test" ]] || die "用法：sb target test [host]"
