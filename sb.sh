@@ -8,7 +8,7 @@
 set -Eeuo pipefail
 umask 077
 
-readonly SB_VERSION="1.1.8"
+readonly SB_VERSION="1.1.9"
 readonly SB_SCRIPT_UPDATE_URL_DEFAULT="https://raw.githubusercontent.com/Chaobin8/my-singbox-setup/main/sb.sh"
 readonly SB_SCRIPT_UPDATE_FALLBACK_DEFAULT="https://testingcf.jsdelivr.net/gh/Chaobin8/my-singbox-setup@main/sb.sh"
 readonly SING_BOX_VERSION="1.14.11"
@@ -620,6 +620,12 @@ telegram_domains = [
     "telegram.org", "t.me", "telegram.me", "telesco.pe", "telegra.ph",
     "tdesktop.com", "telegram.dog", "cdn-telegram.org",
 ]
+# Additional suffixes that are known to be domestic services and should bypass
+# both FakeIP and the proxy. Keep this list small and explicit; add domains
+# here when a domestic service is incorrectly routed through the proxy.
+extra_cn_direct_domains = [
+    "cn",
+]
 proxy_domains = google_domains + telegram_domains
 local_dns_domains = [
     "lan", "local", "localhost", "msftconnecttest.com", "msftncsi.com",
@@ -627,11 +633,13 @@ local_dns_domains = [
     "time.windows.com", "ntp.aliyun.com", "ntp.tencent.com",
 ]
 telegram_ip_cidrs = [
-    "91.108.4.0/22", "91.108.8.0/22", "91.108.12.0/22",
-    "91.108.16.0/22", "91.108.20.0/22", "91.108.56.0/22",
-    "149.154.160.0/20", "91.105.192.0/23", "185.76.151.0/24",
-    "95.161.64.0/20", "2001:b28:f23d::/48", "2001:b28:f23f::/48",
-    "2001:67c:4e8::/48", "2001:b28:f23c::/48", "2a0a:f280::/32",
+    # Synced with https://core.telegram.org/resources/cidr.txt
+    "149.154.160.0/20", "91.105.192.0/23", "91.108.4.0/22",
+    "91.108.8.0/22", "91.108.12.0/22", "91.108.16.0/22",
+    "91.108.20.0/22", "91.108.56.0/22", "185.76.151.0/24",
+    "2001:b28:f23d::/48", "2001:b28:f23f::/48",
+    "2001:67c:4e8::/48", "2001:b28:f23c::/48",
+    "2a0a:f280::/32",
 ]
 
 client = {
@@ -658,13 +666,14 @@ client = {
             {"domain_suffix": proxy_domains, "query_type": ["A", "AAAA"], "action": "route", "server": "fakeip"},
             {"domain_suffix": proxy_domains, "action": "route", "server": "dns-proxy"},
             {"rule_set": ["geosite-cn"], "action": "route", "server": "dns-cn"},
+            {"domain_suffix": extra_cn_direct_domains, "action": "route", "server": "dns-cn"},
             {"domain_suffix": local_dns_domains, "action": "route", "server": "dns-cn"},
             {"query_type": ["A", "AAAA"], "action": "route", "server": "fakeip"},
         ],
         "final": "dns-proxy",
         "strategy": "ipv4_only",
         "cache_capacity": 4096,
-        "optimistic": {"enabled": True, "timeout": "72h"},
+        "optimistic": {"enabled": True, "timeout": "12h"},
         "timeout": "10s",
         "reverse_mapping": True,
     },
@@ -729,14 +738,14 @@ client = {
             "tag": "♻️ 自动选择",
             "outbounds": ["reality", "hysteria2"],
             "url": "http://www.gstatic.com/generate_204",
-            "interval": "5m0s",
+            "interval": "2m0s",
             "tolerance": 100,
             "interrupt_exist_connections": False,
         },
         {
             "type": "selector",
             "tag": "✈️ Proxy",
-            "default": "hysteria2",
+            "default": "♻️ 自动选择",
             "outbounds": ["♻️ 自动选择", "reality", "hysteria2"],
         },
         {"type": "direct", "tag": "🎯 direct"},
@@ -765,6 +774,7 @@ client = {
             {"domain_suffix": google_domains, "outbound": "✈️ Proxy"},
             {"domain_suffix": telegram_domains, "outbound": "✈️ Proxy"},
             {"ip_cidr": telegram_ip_cidrs, "outbound": "✈️ Proxy"},
+            {"domain_suffix": extra_cn_direct_domains, "outbound": "🎯 direct"},
             {"rule_set": ["geosite-cn", "geoip-cn"], "outbound": "🎯 direct"},
             {"network": ["udp"], "port": 443, "action": "reject"},
         ],
@@ -816,6 +826,7 @@ for cidr in telegram_ip_cidrs:
         mihomo_rules.append(f"IP-CIDR6,{cidr},Proxy,no-resolve")
     else:
         mihomo_rules.append(f"IP-CIDR,{cidr},Proxy,no-resolve")
+mihomo_rules += [f"DOMAIN-SUFFIX,{domain},DIRECT" for domain in extra_cn_direct_domains]
 mihomo_rules += [
     "GEOSITE,cn,DIRECT",
     "GEOIP,CN,DIRECT",
@@ -891,13 +902,13 @@ mihomo = {
         {
             "name": "Proxy",
             "type": "select",
-            "proxies": ["SB-Hysteria2", "Auto", "SB-Reality"],
+            "proxies": ["Auto", "SB-Hysteria2", "SB-Reality"],
         },
         {
             "name": "Auto",
             "type": "url-test",
             "url": "http://www.gstatic.com/generate_204",
-            "interval": 300,
+            "interval": 120,
             "tolerance": 100,
             "proxies": ["SB-Reality", "SB-Hysteria2"],
         },
@@ -1003,10 +1014,11 @@ assert [item["tag"] for item in client["outbounds"]] == [
 ]
 assert client["outbounds"][2]["type"] == "urltest"
 assert client["outbounds"][2]["outbounds"] == ["reality", "hysteria2"]
+assert client["outbounds"][2]["interval"] == "2m0s"
 assert client["outbounds"][2]["tolerance"] == 100
 assert client["outbounds"][2]["interrupt_exist_connections"] is False
 assert client["outbounds"][3]["type"] == "selector"
-assert client["outbounds"][3]["default"] == "hysteria2"
+assert client["outbounds"][3]["default"] == "♻️ 自动选择"
 assert client["outbounds"][3]["outbounds"] == ["♻️ 自动选择", "reality", "hysteria2"]
 assert client["route"]["final"] == "✈️ Proxy"
 assert client["experimental"]["clash_api"]["external_controller"] == "127.0.0.1:9090"
@@ -1014,6 +1026,7 @@ assert client["experimental"]["clash_api"]["default_mode"] == state["default_mod
 assert "ntp" not in client
 assert client["dns"]["final"] == "dns-proxy"
 assert client["dns"]["strategy"] == "ipv4_only"
+assert client["dns"]["optimistic"] == {"enabled": True, "timeout": "12h"}
 assert {item["tag"] for item in client["dns"]["servers"]} == {"fakeip", "dns-cn", "dns-proxy"}
 assert all(item.get("tag") in {"geosite-cn", "geoip-cn"} for item in client["route"]["rule_set"])
 assert any(
@@ -1023,6 +1036,21 @@ assert any(
 assert any(
     isinstance(rule.get("ip_cidr"), list) and "149.154.160.0/20" in rule["ip_cidr"]
     for rule in client["route"]["rules"]
+)
+assert not any(
+    isinstance(rule.get("ip_cidr"), list) and "95.161.64.0/20" in rule["ip_cidr"]
+    for rule in client["route"]["rules"]
+)
+assert any(
+    rule.get("domain_suffix") == ["cn"] and rule.get("outbound") == "🎯 direct"
+    for rule in client["route"]["rules"]
+)
+assert next(
+    index for index, rule in enumerate(client["route"]["rules"])
+    if rule.get("outbound") == "✈️ Proxy" and "googleapis.cn" in rule.get("domain_suffix", [])
+) < next(
+    index for index, rule in enumerate(client["route"]["rules"])
+    if rule.get("outbound") == "🎯 direct" and rule.get("domain_suffix") == ["cn"]
 )
 assert any(item.get("tag") == "fakeip" for item in client["dns"]["servers"])
 assert client["route"]["default_http_client"] == "http-client-direct"
@@ -1045,8 +1073,9 @@ assert mihomo["dns"]["fallback-filter"] == {"geoip": True, "geoip-code": "CN"}
 assert len(mihomo["proxies"]) == 2
 assert mihomo["proxies"][1]["fingerprint"] == state["hysteria2"]["cert_sha256"]
 assert [item["name"] for item in mihomo["proxy-groups"]] == ["Proxy", "Auto"]
-assert mihomo["proxy-groups"][0]["proxies"] == ["SB-Hysteria2", "Auto", "SB-Reality"]
+assert mihomo["proxy-groups"][0]["proxies"] == ["Auto", "SB-Hysteria2", "SB-Reality"]
 assert mihomo["proxy-groups"][1]["type"] == "url-test"
+assert mihomo["proxy-groups"][1]["interval"] == 120
 assert mihomo["proxy-groups"][1]["tolerance"] == 100
 assert mihomo["proxy-groups"][1]["proxies"] == ["SB-Reality", "SB-Hysteria2"]
 mihomo_rule_set = mihomo["rules"]
@@ -1057,6 +1086,8 @@ assert "GEOSITE,tencent,DIRECT" not in mihomo_rule_set
 assert "DOMAIN-SUFFIX,google.com,Proxy" in mihomo_rule_set
 assert "DOMAIN-SUFFIX,googleapis.cn,Proxy" in mihomo_rule_set
 assert "DOMAIN-SUFFIX,telegram.org,Proxy" in mihomo_rule_set
+assert "DOMAIN-SUFFIX,cn,DIRECT" in mihomo_rule_set
+assert mihomo_rule_set.index("DOMAIN-SUFFIX,googleapis.cn,Proxy") < mihomo_rule_set.index("DOMAIN-SUFFIX,cn,DIRECT")
 assert "IP-CIDR,149.154.160.0/20,Proxy,no-resolve" in mihomo_rule_set
 assert "IP-CIDR6,2001:b28:f23d::/48,Proxy,no-resolve" in mihomo_rule_set
 assert "AND,((NETWORK,UDP),(DST-PORT,443),(GEOSITE,google)),REJECT" in mihomo_rule_set
