@@ -29,7 +29,7 @@ https://testingcf.jsdelivr.net/gh/Chaobin8/my-singbox-setup@main/sb.sh
 | 8443 | UDP | Hysteria2 |
 | 18080 | TCP | Caddy 订阅和规则集 |
 
-脚本会自动写入 UFW 规则；**AWS 安全组需要你自己放行上述端口**。SSH 建议只允许自己的 IP。
+脚本会自动关闭 UFW（如已安装），不再写入 UFW 端口规则；**端口由 AWS 安全组控制，需要你自己放行上述端口**。SSH 建议只允许自己的 IP。
 
 ## 常用命令
 
@@ -101,4 +101,4 @@ curl -fsSL https://raw.githubusercontent.com/Chaobin8/my-singbox-setup/main/sb.s
 
 会删除本项目生成的服务、配置、订阅、规则集和脚本；如果安装前备份了原始 Caddyfile 或 `/etc/sing-box`，会恢复原配置。
 
-不会卸载 apt 软件包，不会删除 UFW 规则，也不会恢复 sysctl、时区设置。原始 sing-box systemd 服务没有备份，需要时请自行恢复。只适合专用 VPS。
+不会卸载 apt 软件包，不会删除旧 UFW 规则，也不会重新开启 UFW；不会恢复 sysctl、时区设置。原始 sing-box systemd 服务没有备份，需要时请自行恢复。只适合专用 VPS。

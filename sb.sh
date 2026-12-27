@@ -8,7 +8,7 @@
 set -Eeuo pipefail
 umask 077
 
-readonly SB_VERSION="1.1.4"
+readonly SB_VERSION="1.1.5"
 readonly SB_SCRIPT_UPDATE_URL_DEFAULT="https://raw.githubusercontent.com/Chaobin8/my-singbox-setup/main/sb.sh"
 readonly SB_SCRIPT_UPDATE_FALLBACK_DEFAULT="https://testingcf.jsdelivr.net/gh/Chaobin8/my-singbox-setup@main/sb.sh"
 readonly SING_BOX_VERSION="1.14.11"
@@ -1323,10 +1323,9 @@ install_packages() {
     export DEBIAN_FRONTEND=noninteractive
     apt-get update
     apt-get install -y --no-install-recommends \
-        curl ca-certificates jq ufw caddy openssl tar gzip \
+        curl ca-certificates jq caddy openssl tar gzip \
         python3 python3-yaml iproute2
     command -v systemctl >/dev/null 2>&1 || die "systemctl 不可用。"
-    command -v sshd >/dev/null 2>&1 || die "OpenSSH 服务端未安装；无法安全配置 UFW。"
     id caddy >/dev/null 2>&1 || die "Ubuntu caddy 包未创建 caddy 系统用户。"
 }
 
@@ -1438,50 +1437,20 @@ configure_clock_and_network() {
         die "BBR 未生效。"
 }
 
-ensure_ssh_ufw_rules() {
-    local sshd_dump port
-    local -a ports=()
-    sshd_dump="$(sshd -T)" || die "sshd -T 失败，不能安全确定现有 SSH 端口；未改动 UFW。"
-    ports+=(22)
-    while IFS= read -r port; do
-        [[ -n "$port" ]] && ports+=("$port")
-    done < <(awk '$1 == "port" {print $2}' <<< "$sshd_dump")
-    if [[ -n "${SSH_CONNECTION:-}" ]]; then
-        read -r -a ssh_parts <<< "$SSH_CONNECTION"
-        if [[ ${#ssh_parts[@]} -ge 4 ]]; then
-            ports+=("${ssh_parts[3]}")
-        fi
+ensure_ufw_disabled() {
+    if command -v ufw >/dev/null 2>&1; then
+        ufw --force disable >/dev/null || return 1
     fi
-    local -A seen=()
-    for port in "${ports[@]}"; do
-        validate_port "$port" || continue
-        [[ -z "${seen[$port]:-}" ]] || continue
-        seen[$port]=1
-        ufw allow "${port}/tcp" comment "SB SSH ${port}" >/dev/null ||
-            die "添加 SSH 防火墙规则失败（端口 ${port}）；未重置现有规则。"
-    done
-}
-
-ensure_ufw_service_ports() {
-    local state_file="$1" reality_port hy2_port sub_port
-    reality_port="$(jq -r '.reality.listen_port' "$state_file")"
-    hy2_port="$(jq -r '.hysteria2.listen_port' "$state_file")"
-    sub_port="$(jq -r '.subscription.port' "$state_file")"
-    ufw allow "${reality_port}/tcp" comment "SB Reality" >/dev/null || return 1
-    ufw allow "${hy2_port}/udp" comment "SB Hysteria2" >/dev/null || return 1
-    ufw allow "${sub_port}/tcp" comment "SB subscription" >/dev/null || return 1
+    return 0
 }
 
 configure_ufw() {
-    local state_file="$1"
-    command -v ufw >/dev/null 2>&1 || die "找不到 ufw。"
-    ensure_ssh_ufw_rules
-    ensure_ufw_service_ports "$state_file" ||
-        die "添加 SB 服务防火墙规则失败；未重置现有规则。"
-    ufw default deny incoming >/dev/null || die "无法设置 UFW 默认入站策略。"
-    ufw default allow outgoing >/dev/null || die "无法设置 UFW 默认出站策略。"
-    ufw --force enable >/dev/null || die "无法启用 UFW。"
-    ok "UFW 已启用；保留了所有已有规则。"
+    if ! command -v ufw >/dev/null 2>&1; then
+        say "UFW 未安装，跳过关闭。"
+        return 0
+    fi
+    ensure_ufw_disabled || die "无法关闭 UFW。"
+    ok "UFW 已关闭；端口由 AWS 安全组管理。"
 }
 
 prepare_directories() {
@@ -1863,7 +1832,7 @@ restore_and_verify() {
     snapshot_applied="$(make_tmp)/applied-state.json"
     cp -- "$snapshot/applied-state.json" "$snapshot_applied"
     restore_snapshot_payload "$snapshot" || return 1
-    ensure_ufw_service_ports "$snapshot_applied" || return 1
+    ensure_ufw_disabled || return 1
     verify_live_services "$snapshot_applied"
 }
 
@@ -1919,8 +1888,8 @@ perform_apply() {
     else
         SB_VALIDATE_CADDY_REQUIRED=1 validate_render_dir "$work_dir/render" "$final_state"
     fi
-    ensure_ufw_service_ports "$final_state" ||
-        die "无法为待发布端口添加 UFW 规则；现有发布未改动。"
+    ensure_ufw_disabled ||
+        die "无法关闭 UFW；现有发布未改动。"
     ensure_rule_sets || die "无法下载或安装客户端规则集；现有发布未改动。"
 
     if [[ -f "$APPLIED_STATE" && ! -L "$APPLIED_STATE" ]]; then
@@ -2016,7 +1985,7 @@ cmd_install() {
     fi
 
     ensure_initial_certificate_exists
-    configure_ufw "$STATE_FILE"
+    configure_ufw
     install_sing_box_unit
 
     if [[ -f "$APPLIED_STATE" ]]; then
@@ -2455,12 +2424,6 @@ doctor_pass_fail() {
 }
 doctor_warn() { warn "$*"; }
 
-ufw_has_port() {
-    local port="$1" protocol="$2"
-    LC_ALL=C ufw status 2>/dev/null |
-        grep -Eq "(^|[[:space:]])${port}/${protocol}([[:space:]]+\(v6\))?[[:space:]]+ALLOW"
-}
-
 cmd_doctor() {
     [[ $# -eq 0 ]] || die "用法：sb doctor"
     require_runtime
@@ -2567,7 +2530,15 @@ cmd_doctor() {
     else
         doctor_fail "IPv6 禁用参数不完整"
     fi
-    if LC_ALL=C ufw status 2>/dev/null | grep -q 'Status: active'; then doctor_pass "UFW active"; else doctor_fail "UFW 非 active"; fi
+    if command -v ufw >/dev/null 2>&1; then
+        if LC_ALL=C ufw status 2>/dev/null | grep -q 'Status: inactive'; then
+            doctor_pass "UFW 已关闭（端口由 AWS 安全组管理）"
+        else
+            doctor_fail "UFW 当前不是 inactive；apply/install 会自动关闭"
+        fi
+    else
+        doctor_pass "UFW 未安装（端口由 AWS 安全组管理）"
+    fi
     local reality_port hy2_port subscription_port live_state_file
     if [[ -f "$APPLIED_STATE" ]]; then
         live_state_file="$APPLIED_STATE"
@@ -2577,9 +2548,6 @@ cmd_doctor() {
     reality_port="$(jq -r '.reality.listen_port' "$live_state_file")"
     hy2_port="$(jq -r '.hysteria2.listen_port' "$live_state_file")"
     subscription_port="$(jq -r '.subscription.port' "$live_state_file")"
-    if ufw_has_port "$reality_port" tcp; then doctor_pass "UFW 已允许 Reality TCP ${reality_port}"; else doctor_warn "未在 UFW 列表中确认 Reality TCP ${reality_port}；可能由既有宽规则覆盖"; fi
-    if ufw_has_port "$hy2_port" udp; then doctor_pass "UFW 已允许 Hysteria2 UDP ${hy2_port}"; else doctor_warn "未在 UFW 列表中确认 Hysteria2 UDP ${hy2_port}；可能由既有宽规则覆盖"; fi
-    if ufw_has_port "$subscription_port" tcp; then doctor_pass "UFW 已允许订阅 TCP ${subscription_port}"; else doctor_warn "未在 UFW 列表中确认订阅 TCP ${subscription_port}；可能由既有宽规则覆盖"; fi
     if ss -H -ltn "sport = :${reality_port}" | grep -q .; then doctor_pass "Reality TCP 端口正在监听"; else doctor_fail "Reality TCP 端口未监听"; fi
     if ss -H -lun "sport = :${hy2_port}" | grep -q .; then doctor_pass "Hysteria2 UDP 端口正在监听"; else doctor_fail "Hysteria2 UDP 端口未监听"; fi
     if ss -H -ltn "sport = :${subscription_port}" | grep -q .; then doctor_pass "订阅 HTTP 端口正在监听"; else doctor_fail "订阅 HTTP 端口未监听"; fi
