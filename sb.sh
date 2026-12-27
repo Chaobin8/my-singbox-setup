@@ -8,7 +8,7 @@
 set -Eeuo pipefail
 umask 077
 
-readonly SB_VERSION="1.1.5"
+readonly SB_VERSION="1.1.6"
 readonly SB_SCRIPT_UPDATE_URL_DEFAULT="https://raw.githubusercontent.com/Chaobin8/my-singbox-setup/main/sb.sh"
 readonly SB_SCRIPT_UPDATE_FALLBACK_DEFAULT="https://testingcf.jsdelivr.net/gh/Chaobin8/my-singbox-setup@main/sb.sh"
 readonly SING_BOX_VERSION="1.14.11"
@@ -2690,7 +2690,7 @@ cmd_help() {
 SB - Ubuntu 24.04 单机 sing-box 一键部署工具
 
 用法：
-  sb                               打开 10 项管理菜单
+  sb                               打开 11 项管理菜单
   sudo bash sb.sh install          首次安装；也可安全重跑以恢复未完成安装
   sb apply                         本地重新生成客户端配置并发布
   sb rollback [快照]               恢复指定快照；省略名称时使用最新快照
@@ -2786,6 +2786,59 @@ menu_logs() {
     cmd_logs "$service" "$lines" || true
 }
 
+menu_ports() {
+    local choice key port confirm reality_port hy2_port sub_port
+    while true; do
+        say ""
+        say "修改端口"
+        say "  1) Reality TCP 端口：$(jq -r '.reality.listen_port' "$STATE_FILE")"
+        say "  2) Hysteria2 UDP 端口：$(jq -r '.hysteria2.listen_port' "$STATE_FILE")"
+        say "  3) 订阅 TCP 端口：$(jq -r '.subscription.port' "$STATE_FILE")"
+        say "  0) 返回"
+        say "修改后需要到 AWS/Lightsail 安全组放行新端口；脚本只会关闭 UFW，不会改云安全组。"
+        read -r -p "选择: " choice || return 0
+        case "$choice" in
+            1|2|3)
+                read -r -p "新端口: " port || return 0
+                if ! validate_port "$port"; then
+                    warn "端口必须是 1..65535 的整数。"
+                    continue
+                fi
+                port=$((10#$port))
+                case "$choice" in
+                    1) key="reality-port" ;;
+                    2) key="hy2-port" ;;
+                    3) key="subscription-port" ;;
+                esac
+                reality_port="$(jq -r '.reality.listen_port' "$STATE_FILE")"
+                hy2_port="$(jq -r '.hysteria2.listen_port' "$STATE_FILE")"
+                sub_port="$(jq -r '.subscription.port' "$STATE_FILE")"
+                case "$key" in
+                    reality-port) reality_port="$port" ;;
+                    hy2-port) hy2_port="$port" ;;
+                    subscription-port) sub_port="$port" ;;
+                esac
+                if [[ "$reality_port" == "$hy2_port" || "$reality_port" == "$sub_port" || "$hy2_port" == "$sub_port" ]]; then
+                    warn "Reality、Hysteria2 和订阅端口必须互不相同。"
+                    continue
+                fi
+                read -r -p "确认修改并立即发布？[y/N] " confirm || return 0
+                if [[ "${confirm,,}" == "y" || "${confirm,,}" == "yes" ]]; then
+                    if cmd_client_set "$key" "$port"; then
+                        if [[ "$key" == "subscription-port" ]]; then
+                            say "订阅端口已修改；请用菜单 3 查看新的订阅链接。"
+                        else
+                            say "端口已修改；请在客户端刷新订阅，并在 AWS/Lightsail 安全组放行新端口。"
+                        fi
+                    fi
+                fi
+                ;;
+            0) return 0 ;;
+            *) warn "无效选择。" ;;
+        esac
+    done
+}
+
 show_menu() {
     require_runtime
     require_state
@@ -2802,7 +2855,8 @@ show_menu() {
         say "  7) 日志与诊断"
         say "  8) 更新分流模式（刷新规则集）"
         say "  9) 重新生成客户端配置（本地）"
-        say " 10) 帮助"
+        say " 10) 修改端口"
+        say " 11) 帮助"
         say "  0) 退出"
         read -r -p "选择: " choice || return 0
         case "$choice" in
@@ -2830,7 +2884,8 @@ show_menu() {
                 ;;
             8) cmd_rules refresh || true ;;
             9) cmd_apply || true ;;
-            10) cmd_help ;;
+            10) menu_ports ;;
+            11) cmd_help ;;
             0) return 0 ;;
             *) warn "无效选择。" ;;
         esac

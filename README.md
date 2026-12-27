@@ -47,11 +47,13 @@ https://testingcf.jsdelivr.net/gh/Chaobin8/my-singbox-setup@main/sb.sh
 
 `sudo sb links` 会显示包含 token 的订阅链接，不要公开分享。
 
-`sudo sb` 打开 10 项菜单，菜单里的 **8) 更新分流模式** 和 **9) 重新生成客户端配置** 对应上面两个命令。
+`sudo sb` 打开 11 项菜单，菜单里的 **8) 更新分流模式**、**9) 重新生成客户端配置** 和 **10) 修改端口** 对应上面的功能。
 
 **9) 重新生成客户端配置**只使用当前 VPS 已安装的 `sb.sh` 和 `/etc/sb/state.json`，重新生成并发布客户端配置，不连接 GitHub；token 和订阅地址不变，客户端刷新订阅即可。
 
 更新分流模式只刷新 SFA 的 2 个 MetaCubeX 规则文件；FlClash 的 CN/GeoIP 数据由 App 内置规则提供。更新分流模式后，SFA 可能还需要刷新订阅或清理规则缓存，才会立刻拿到新规则。
+
+**10) 修改端口**可以修改 Reality TCP、Hysteria2 UDP 和订阅 TCP 端口。修改后会立即重新生成并发布；修改订阅端口后，需要使用菜单 3 查看新的订阅链接。新端口必须在 AWS/Lightsail 安全组放行；脚本只关闭 UFW，不修改云安全组。
 
 如果确实要更新 `sb.sh` 代码本身，先上传新版并运行 `install`，或者单独执行 `sudo sb sync`；`sync` 才会访问 GitHub。
 
