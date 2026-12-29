@@ -8,7 +8,7 @@
 set -Eeuo pipefail
 umask 077
 
-readonly SB_VERSION="1.2.2"
+readonly SB_VERSION="1.2.3"
 readonly SB_SCRIPT_UPDATE_URL_DEFAULT="https://raw.githubusercontent.com/Chaobin8/my-singbox-setup/main/sb.sh"
 readonly SB_SCRIPT_UPDATE_FALLBACK_DEFAULT="https://testingcf.jsdelivr.net/gh/Chaobin8/my-singbox-setup@main/sb.sh"
 readonly SING_BOX_VERSION="1.14.11"
@@ -2005,8 +2005,9 @@ check_subscriptions_http() {
 }
 
 probe_client_outbound() {
-    local tag="$1" render_dir="$2" port config log pid rc=1 attempt
-    port="$(python3 - <<'PY'
+    local tag="$1" render_dir="$2" sub_port="$3" probe_dir probe_port config log pid rc=1 attempt code
+    probe_dir="$(make_tmp)"
+    probe_port="$(python3 - <<'PY'
 import socket
 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 s.bind(("127.0.0.1", 0))
@@ -2014,9 +2015,9 @@ print(s.getsockname()[1])
 s.close()
 PY
 )" || return 1
-    config="$(make_tmp)/probe-${tag}.json"
-    log="$(make_tmp)/probe-${tag}.log"
-    jq --arg tag "$tag" --argjson port "$port" '
+    config="$probe_dir/config.json"
+    log="$probe_dir/probe.log"
+    jq --arg tag "$tag" --argjson port "$probe_port" '
         {log:{level:"error"},
          inbounds:[{type:"mixed",tag:"probe-in",listen:"127.0.0.1",listen_port:$port}],
          outbounds:[.outbounds[] | select(.tag == $tag) | .server = "127.0.0.1"],
@@ -2025,16 +2026,22 @@ PY
     "$SING_BOX_BIN" check -c "$config" >/dev/null 2>&1 || return 1
     "$SING_BOX_BIN" run -c "$config" >"$log" 2>&1 &
     pid=$!
-    for attempt in 1 2 3 4 5 6 7 8 9 10; do
-        if env -u NO_PROXY -u no_proxy curl -fsS -x "http://127.0.0.1:${port}" \
-            --connect-timeout 2 --max-time 5 -o /dev/null \
-            http://www.gstatic.com/generate_204 2>/dev/null; then
+    for attempt in 1 2 3; do
+        code="$(env -u NO_PROXY -u no_proxy curl -sS -x "http://127.0.0.1:${probe_port}" \
+            --connect-timeout 2 --max-time 3 -o /dev/null -w '%{http_code}' \
+            "http://127.0.0.1:${sub_port}/" 2>/dev/null || true)"
+        if [[ -n "$code" && "$code" != "000" ]]; then
             rc=0
             break
         fi
         kill -0 "$pid" 2>/dev/null || break
-        sleep 0.5
+        sleep 0.3
     done
+    if [[ "$rc" == "0" ]] && ! env -u NO_PROXY -u no_proxy curl -fsS \
+        -x "http://127.0.0.1:${probe_port}" --connect-timeout 2 --max-time 3 \
+        -o /dev/null http://www.gstatic.com/generate_204 2>/dev/null; then
+        warn "客户端探测 ${tag} 本机通路正常，但外部 gstatic 探测失败；可能是外网瞬断，不回滚。"
+    fi
     kill "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
     if [[ "$rc" != "0" ]]; then
@@ -2044,9 +2051,10 @@ PY
 }
 
 verify_client_protocols() {
-    local render_dir="$1" tag
+    local render_dir="$1" state_file="$2" tag sub_port
+    sub_port="$(jq -r '.subscription.port' "$state_file")"
     for tag in reality hysteria2; do
-        probe_client_outbound "$tag" "$render_dir" || return 1
+        probe_client_outbound "$tag" "$render_dir" "$sub_port" || return 1
     done
     return 0
 }
@@ -2117,7 +2125,7 @@ deploy_render_dir() {
     wait_service_active caddy.service || return 1
     check_subscriptions_http "$final_state" || return 1
     check_live_service_stability "$final_state" || return 1
-    verify_client_protocols "$work_dir" || return 1
+    verify_client_protocols "$work_dir" "$final_state" || return 1
 
     atomic_install_file "$final_state" "$STATE_FILE" 600 root root || return 1
     atomic_install_file "$final_state" "$APPLIED_STATE" 600 root root || return 1
@@ -2137,7 +2145,7 @@ verify_live_services() {
     check_live_service_stability "$state_file" || return 1
     verify_dir="$(make_tmp)/verify"
     render_state "$state_file" "$verify_dir" || return 1
-    verify_client_protocols "$verify_dir" || return 1
+    verify_client_protocols "$verify_dir" "$state_file" || return 1
 }
 
 restore_and_verify() {
@@ -2452,7 +2460,7 @@ rollback_keep_credentials() {
     ' "$target" > "$merged" || return 1
     chmod 600 "$merged"
     atomic_install_file "$merged" "$STATE_FILE" 600 root root || return 1
-    if perform_apply 0; then
+    if ( perform_apply 0 ); then
         return 0
     fi
     atomic_install_file "$APPLIED_STATE" "$STATE_FILE" 600 root root || true

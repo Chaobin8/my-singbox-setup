@@ -8,7 +8,7 @@
 
 > 以下协议实现、指纹和网络环境判断属于版本相关的经验说明，具体行为会随 sing-box/Xray 版本、地区和运营商变化，请以实际测试为准。
 
-- 当前脚本版本：`SB 1.2.2`，锁定官方稳定版 `sing-box 1.14.11`（校验 amd64 / arm64 SHA256），不自动追 `1.15.0-beta.*`。
+- 当前脚本版本：`SB 1.2.3`，锁定官方稳定版 `sing-box 1.14.11`（校验 amd64 / arm64 SHA256），不自动追 `1.15.0-beta.*`。
 - 保持纯 IPv4（服务端与 Caddy 监听 `0.0.0.0`、`dns.strategy: ipv4_only`、sysctl 禁用 IPv6）且不部署公网明文面板。部分国内家宽 IPv4 NAT 可能存在并发连接数限制（具体数值因网络而异）；本项目为避免 IPv6 泄露及 IPv6 443 封锁风险，仍默认彻底禁用 IPv6。
 - **VLESS + REALITY + Vision**：严禁叠加 `multiplex` / `smux` / `mux`，脚本会在生成校验和 `doctor` 中强校验。
 - **uTLS 指纹差异与单变量排查**：据当前版本资料，`sing-box 1.14.11` 的 `chrome` 指纹仍映射 **Chrome 133**（含 `X25519MLKEM768` 两段 ClientHello，与 Xray `26.12.22` 默认 **Chrome 155** 不同）；`firefox`、`safari`、`edge`、`ios`、`qq` 在两边一致。遇到握手后卡顿或间歇断流时，建议**一次只改一个变量**测试（`firefox` / `safari` / `ios`）。其中 `ios` / `edge` / `qq` 这种单包小指纹兼容本项目的 sing-box 服务端，但**不要照搬到 Xray `26.9.8+` 服务端**（无 ML-KEM 会被拒收）。
