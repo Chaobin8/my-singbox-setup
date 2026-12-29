@@ -8,7 +8,7 @@
 set -Eeuo pipefail
 umask 077
 
-readonly SB_VERSION="1.1.10"
+readonly SB_VERSION="1.2.0"
 readonly SB_SCRIPT_UPDATE_URL_DEFAULT="https://raw.githubusercontent.com/Chaobin8/my-singbox-setup/main/sb.sh"
 readonly SB_SCRIPT_UPDATE_FALLBACK_DEFAULT="https://testingcf.jsdelivr.net/gh/Chaobin8/my-singbox-setup@main/sb.sh"
 readonly SING_BOX_VERSION="1.14.11"
@@ -341,6 +341,107 @@ target_supports_reality() {
         -tls1_3 -alpn h2 -verify_hostname "$host" -verify_return_error \
         </dev/null 2>&1 || true; } | tr -d '\r\000')"
     tls_probe_output_supported "$output"
+}
+
+fingerprint_advisory() {
+    local fp="${1,,}"
+    case "$fp" in
+        chrome)
+            printf '提示：sing-box %s 的 chrome 仍映射 Chrome 133 uTLS（含 ML-KEM 两段握手，与 Xray Chrome 155 不同）；若遇间歇断流，可单变量切换 firefox/safari/ios 测试。\n' "$SING_BOX_VERSION"
+            ;;
+        firefox|safari)
+            printf '提示：%s 指纹在 sing-box 与 Xray 间一致，适合做单变量对比测试。\n' "$fp"
+            ;;
+        ios|edge|qq)
+            printf '提示：%s 为单包小指纹，兼容本 sing-box 服务端（可避开 ML-KEM 分包），但请勿照搬到 Xray 26.9.8+ 服务端。\n' "$fp"
+            ;;
+        random|randomized|randomizednoalpn)
+            printf '注意：%s 为随机指纹，不利于稳定排查与单变量对比；建议优先使用 chrome、firefox 或 safari。\n' "$fp"
+            ;;
+        *)
+            return 0
+            ;;
+    esac
+}
+
+probe_reality_targets() {
+    local attempts="${SB_TARGET_PROBES:-3}"
+    local timeout_s="${SB_TARGET_TIMEOUT:-4}"
+    python3 - "$attempts" "$timeout_s" "$@" <<'PY'
+import json
+import socket
+import ssl
+import statistics
+import sys
+import time
+
+attempts = max(1, min(10, int(sys.argv[1])))
+timeout_s = max(1.0, min(15.0, float(sys.argv[2])))
+hosts = sys.argv[3:]
+
+ctx = ssl.create_default_context()
+ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+ctx.set_alpn_protocols(["h2"])
+
+results = []
+for host in hosts:
+    rtts = []
+    errors = []
+    for idx in range(attempts):
+        sock = None
+        ssock = None
+        start = time.monotonic()
+        try:
+            infos = socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM)
+            if not infos:
+                raise OSError("no IPv4 A record")
+            sockaddr = infos[0][4]
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.settimeout(timeout_s)
+            sock.connect(sockaddr)
+            ssock = ctx.wrap_socket(sock, server_hostname=host)
+            sock = None
+            proto = ssock.version()
+            alpn = ssock.selected_alpn_protocol()
+            if proto != "TLSv1.3":
+                raise ssl.SSLError(f"protocol={proto}")
+            if alpn != "h2":
+                raise ssl.SSLError(f"alpn={alpn}")
+            rtts.append(round((time.monotonic() - start) * 1000.0, 1))
+        except Exception as exc:
+            msg = str(exc).strip() or exc.__class__.__name__
+            if len(msg) > 80:
+                msg = msg[:77] + "..."
+            errors.append(msg)
+        finally:
+            if ssock is not None:
+                try:
+                    ssock.close()
+                except Exception:
+                    pass
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+        if idx + 1 < attempts:
+            time.sleep(0.1)
+    median_ms = round(statistics.median(rtts), 1) if rtts else None
+    min_ms = min(rtts) if rtts else None
+    max_ms = max(rtts) if rtts else None
+    results.append({
+        "host": host,
+        "ok": len(rtts),
+        "total": attempts,
+        "median_ms": median_ms,
+        "min_ms": min_ms,
+        "max_ms": max_ms,
+        "error": errors[0] if errors else "",
+    })
+
+results.sort(key=lambda r: (-r["ok"], r["median_ms"] if r["median_ms"] is not None else 1e9, r["host"]))
+print(json.dumps(results, ensure_ascii=False))
+PY
 }
 
 choose_reality_target() {
@@ -887,7 +988,7 @@ mihomo = {
             "DOMAIN-SUFFIX,gstatic.cn,fake-ip",
             "DOMAIN-SUFFIX,ggpht.cn,fake-ip",
             "GEOSITE,cn,real-ip",
-            "DOMAIN-SUFFIX,cn,real-ip",
+            *[f"DOMAIN-SUFFIX,{domain},real-ip" for domain in extra_cn_direct_domains],
             "DOMAIN-SUFFIX,lan,real-ip",
             "DOMAIN-SUFFIX,local,real-ip",
             "DOMAIN,localhost,real-ip",
@@ -1013,6 +1114,9 @@ client = json.load(open(os.path.join(out_dir, "sing-box.json"), encoding="utf-8"
 mihomo = yaml.safe_load(open(os.path.join(out_dir, "mihomo.yaml"), encoding="utf-8"))
 
 assert all(item.get("type") != "tun" for item in server.get("inbounds", []))
+assert all(item.get("listen") == "0.0.0.0" for item in server.get("inbounds", []))
+assert all("multiplex" not in item for item in server.get("inbounds", []))
+assert all("masquerade" not in item for item in server.get("inbounds", []) if item.get("type") == "hysteria2")
 assert "experimental" not in server and "clash_api" not in json.dumps(server)
 assert server["route"]["default_domain_resolver"] == "local"
 assert server["dns"]["strategy"] == "ipv4_only"
@@ -1026,6 +1130,10 @@ assert "platform" in tun and tun["platform"]["http_proxy"]["enabled"] is True
 assert [item["tag"] for item in client["outbounds"]] == [
     "reality", "hysteria2", "♻️ 自动选择", "✈️ Proxy", "🎯 direct",
 ]
+for item in client["outbounds"]:
+    if item.get("type") == "vless":
+        assert item.get("flow") == "xtls-rprx-vision"
+        assert "multiplex" not in item
 assert client["outbounds"][2]["type"] == "urltest"
 assert client["outbounds"][2]["outbounds"] == ["reality", "hysteria2"]
 assert client["outbounds"][2]["interval"] == "2m0s"
@@ -1059,7 +1167,7 @@ assert not any(
     for rule in client["route"]["rules"]
 )
 assert any(
-    rule.get("domain_suffix") == ["cn"] and rule.get("outbound") == "🎯 direct"
+    isinstance(rule.get("domain_suffix"), list) and "cn" in rule["domain_suffix"] and rule.get("outbound") == "🎯 direct"
     for rule in client["route"]["rules"]
 )
 assert next(
@@ -1067,7 +1175,7 @@ assert next(
     if rule.get("outbound") == "✈️ Proxy" and "googleapis.cn" in rule.get("domain_suffix", [])
 ) < next(
     index for index, rule in enumerate(client["route"]["rules"])
-    if rule.get("outbound") == "🎯 direct" and rule.get("domain_suffix") == ["cn"]
+    if rule.get("outbound") == "🎯 direct" and isinstance(rule.get("domain_suffix"), list) and "cn" in rule["domain_suffix"]
 )
 assert any(item.get("tag") == "fakeip" for item in client["dns"]["servers"])
 assert client["route"]["default_http_client"] == "http-client-direct"
@@ -1098,6 +1206,10 @@ for host in ("google.cn", "google.com.cn", "g.cn", "googleapis.cn", "gstatic.cn"
     assert f"DOMAIN-SUFFIX,{host},fake-ip" in fake_ip_filter
     assert fake_ip_filter.index(f"DOMAIN-SUFFIX,{host},fake-ip") < fake_ip_filter.index("DOMAIN-SUFFIX,cn,real-ip")
 assert len(mihomo["proxies"]) == 2
+for proxy_item in mihomo["proxies"]:
+    if proxy_item.get("type") == "vless":
+        assert proxy_item.get("flow") == "xtls-rprx-vision"
+        assert "smux" not in proxy_item
 assert mihomo["proxies"][1]["fingerprint"] == state["hysteria2"]["cert_sha256"]
 assert [item["name"] for item in mihomo["proxy-groups"]] == ["Proxy", "Auto"]
 assert mihomo["proxy-groups"][0]["proxies"] == ["Auto", "SB-Hysteria2", "SB-Reality"]
@@ -1140,6 +1252,7 @@ for key, expected in {
     "flow": "xtls-rprx-vision",
 }.items():
     assert params.get(key) == [expected], key
+assert "mux" not in params
 caddy = open(os.path.join(out_dir, "Caddyfile"), encoding="utf-8").read()
 assert state["subscription"]["token"] not in caddy
 assert "browse" not in caddy and "admin off" in caddy and "output discard" in caddy
@@ -1337,20 +1450,24 @@ download_rule_sets() {
         primary="$(rule_set_upstream_url "$tag")"
         fallback="$(rule_set_fallback_url "$tag")"
         rm -f -- "$tmp"
-        if ! curl -fsSL --connect-timeout 10 --max-time 30 --retry 2 --retry-delay 1 --retry-all-errors \
+        if ! curl -fsSL --connect-timeout 10 --max-time 30 --retry 2 --retry-delay 2 --retry-all-errors \
             -o "$tmp" "$primary" 2>/dev/null; then
-            if ! curl -fsSL --connect-timeout 10 --max-time 30 --retry 2 --retry-delay 1 --retry-all-errors \
+            warn "规则集 ${tag} 主源下载失败，尝试回退源..."
+            if ! curl -fsSL --connect-timeout 10 --max-time 30 --retry 2 --retry-delay 2 --retry-all-errors \
                 -o "$tmp" "$fallback" 2>/dev/null; then
+                warn "规则集 ${tag} 回退源下载也失败。"
                 rm -f -- "$tmp"
                 return 1
             fi
         fi
         if [[ ! -s "$tmp" || "$(head -c 3 -- "$tmp")" != "SRS" ]]; then
+            warn "规则集 ${tag} 校验失败：文件为空或缺少 SRS 文件头。"
             rm -f -- "$tmp"
             return 1
         fi
         if [[ -x "$SING_BOX_BIN" ]] &&
             ! "$SING_BOX_BIN" rule-set decompile "$tmp" -o /dev/null >/dev/null 2>&1; then
+            warn "规则集 ${tag} 校验失败：sing-box rule-set decompile 未通过。"
             rm -f -- "$tmp"
             return 1
         fi
@@ -2045,7 +2162,6 @@ cmd_install() {
     install_self
     configure_clock_and_network
     prepare_directories
-    install_sing_box_unit
 
     local sni="${SB_HY2_SNI:-www.apple.com}" reality_port hy2_port subscription_port
     validate_hostname "$sni" || die "SB_HY2_SNI 不是合法主机名；未修改状态。"
@@ -2199,9 +2315,14 @@ cmd_status() {
     say "Caddy 服务：${caddy_state:-unknown}"
     say "状态：${state_sum}"
     say "公网 IPv4：$(jq -r '.public_ip' "$STATE_FILE")"
-    say "Reality：$(jq -r '.reality.target' "$STATE_FILE"):443 / 监听 TCP $(jq -r '.reality.listen_port' "$STATE_FILE") / 指纹 $(jq -r '.reality.fingerprint' "$STATE_FILE")"
+    local fp
+    fp="$(jq -r '.reality.fingerprint' "$STATE_FILE")"
+    say "Reality：$(jq -r '.reality.target' "$STATE_FILE"):443 / 监听 TCP $(jq -r '.reality.listen_port' "$STATE_FILE") / 指纹 ${fp}"
     say "Hysteria2：$(jq -r '.hysteria2.sni' "$STATE_FILE") / 监听 UDP $(jq -r '.hysteria2.listen_port' "$STATE_FILE") / 证书待轮换 $(jq -r '.hysteria2.cert_pending' "$STATE_FILE")"
     say "订阅：HTTP TCP $(jq -r '.subscription.port' "$STATE_FILE") / 默认模式 $(jq -r '.default_mode' "$STATE_FILE")"
+    local fp_note
+    fp_note="$(fingerprint_advisory "$fp" || true)"
+    [[ -n "$fp_note" ]] && say "$fp_note"
     if [[ -d "$SNAPSHOT_ROOT" ]]; then
         local -a snapshots=()
         local item
@@ -2240,28 +2361,51 @@ cmd_links() {
 }
 
 cmd_target_test() {
-    [[ $# -le 1 ]] || die "用法：sb target test [host]"
-    local host
-    if [[ $# -eq 1 ]]; then
-        host="$1"
-        validate_hostname "$host" || die "目标站不是合法主机名。"
-        if target_supports_reality "$host"; then
-            say "$host：支持 TLS 1.3 + ALPN h2"
-            return 0
-        fi
-        say "$host：不支持或连接失败（需要 TLS 1.3 + ALPN h2）"
-        return 1
+    local -a hosts=()
+    local host json_out exit_ok=0
+    if [[ $# -eq 0 ]]; then
+        hosts=("${TARGET_CANDIDATES[@]}")
+    else
+        for host in "$@"; do
+            validate_hostname "$host" || die "目标站不是合法主机名：$host"
+            hosts+=("${host,,}")
+        done
     fi
-    local candidate any=0
-    for candidate in "${TARGET_CANDIDATES[@]}"; do
-        if target_supports_reality "$candidate"; then
-            say "$candidate：支持 TLS 1.3 + ALPN h2"
-            any=1
-        else
-            say "$candidate：不满足要求或连接失败"
-        fi
-    done
-    [[ "$any" == "1" ]]
+    say "从当前 VPS 本机执行 IPv4 TCP+TLS1.3+H2 探测（每站 ${SB_TARGET_PROBES:-3} 次，按成功率与中位握手延迟排序）..."
+    json_out="$(probe_reality_targets "${hosts[@]}")" || die "目标站探测失败。"
+    if python3 - "$json_out" "${#hosts[@]}" <<'PY'; then
+import json
+import sys
+
+results = json.loads(sys.argv[1])
+single_mode = int(sys.argv[2]) == 1
+full_pass = 0
+any_pass = 0
+for item in results:
+    host = item["host"]
+    ok = item["ok"]
+    total = item["total"]
+    if ok == total:
+        full_pass += 1
+        any_pass += 1
+        print(f"  [PASS] {host:<26} {ok}/{total}  中位 {item['median_ms']:.1f} ms（{item['min_ms']:.1f}–{item['max_ms']:.1f} ms）")
+    elif ok > 0:
+        any_pass += 1
+        err = f" | {item['error']}" if item["error"] else ""
+        print(f"  [WARN] {host:<26} {ok}/{total}  中位 {item['median_ms']:.1f} ms（不稳定）{err}")
+    else:
+        err = f" | {item['error']}" if item["error"] else ""
+        print(f"  [FAIL] {host:<26} {ok}/{total}  不满足 TLS 1.3 + ALPN h2 或连接失败{err}")
+if single_mode:
+    raise SystemExit(0 if full_pass == 1 else 1)
+raise SystemExit(0 if any_pass > 0 else 1)
+PY
+        exit_ok=1
+    else
+        exit_ok=0
+    fi
+    say "说明：上述仅为 VPS 到目标站的握手延迟，不代表国内到 VPS 路径；冷门域名也不保证绝对安全，建议保留 2–3 个备选域名。"
+    [[ "$exit_ok" == "1" ]]
 }
 
 cmd_creds() {
@@ -2293,13 +2437,17 @@ cmd_client_show() {
     say "Public IP：$(jq -r '.public_ip' "$state_file")"
     say "Reality target：$(jq -r '.reality.target' "$state_file")"
     say "Reality port：$(jq -r '.reality.listen_port' "$state_file")"
-    say "Reality uTLS fingerprint：$(jq -r '.reality.fingerprint' "$state_file")"
+    local fp fp_note
+    fp="$(jq -r '.reality.fingerprint' "$state_file")"
+    say "Reality uTLS fingerprint：${fp}"
+    fp_note="$(fingerprint_advisory "$fp" || true)"
+    [[ -n "$fp_note" ]] && say "$fp_note"
     say "Hysteria2 port：$(jq -r '.hysteria2.listen_port' "$state_file")"
     say "Hysteria2 SNI：$(jq -r '.hysteria2.sni' "$state_file")"
     say "Subscription port：$(jq -r '.subscription.port' "$state_file")"
     say "Default mode：$(jq -r '.default_mode' "$state_file")"
     say "Hysteria2 certificate pin 已配置（值不在普通状态输出中显示）"
-    say "UUID、密码和 token 请使用 sudo sb creds 明确查看；订阅文件默认只选择 Reality。"
+    say "UUID、密码和 token 请使用 sudo sb creds 明确查看；SFA/FlClash 默认为 Auto（Reality + Hysteria2 测速切换），Shadowrocket 仅含 Reality。"
 }
 
 state_set_key() {
@@ -2427,6 +2575,10 @@ cmd_client_set() {
     ok "已更新 state：$key。"
     if [[ "$key" == "hy2-sni" ]]; then
         say "Hy2 SNI 变更已标记 cert_pending；下一次发布才会生成并使用新证书。"
+    elif [[ "$key" == "fingerprint" ]]; then
+        local fp_note
+        fp_note="$(fingerprint_advisory "$value" || true)"
+        [[ -n "$fp_note" ]] && say "$fp_note"
     fi
     if [[ "$no_apply" == "1" ]]; then
         say "未发布；运行 sudo sb apply 使修改生效。"
@@ -2542,6 +2694,19 @@ cmd_doctor() {
     fi
     if [[ -f "$SERVER_CONFIG" && -x "$SING_BOX_BIN" ]] && "$SING_BOX_BIN" check -c "$SERVER_CONFIG" >/dev/null 2>&1; then
         doctor_pass "服务端配置通过 sing-box check"
+        if python3 - "$SERVER_CONFIG" >/dev/null 2>&1 <<'PY'; then
+import json, sys
+cfg = json.load(open(sys.argv[1], encoding="utf-8"))
+inbounds = cfg.get("inbounds", [])
+assert inbounds
+assert all(ib.get("listen") == "0.0.0.0" for ib in inbounds)
+assert all("multiplex" not in ib for ib in inbounds)
+assert cfg.get("dns", {}).get("strategy") == "ipv4_only"
+PY
+            doctor_pass "服务端配置保持纯 IPv4（0.0.0.0 / ipv4_only）且未启用 multiplex"
+        else
+            doctor_fail "服务端配置未保持纯 IPv4 或意外启用了 multiplex"
+        fi
     else
         doctor_fail "服务端配置无法通过 sing-box check"
     fi
@@ -2566,7 +2731,20 @@ cmd_doctor() {
             doctor_fail "已发布订阅或托管规则集的本地 HTTP 检查失败"
         fi
         if grep -q 'handle_path /rules/' "$CADDYFILE" 2>/dev/null; then
-            if rule_sets_ready; then doctor_pass "2 个客户端规则集已由 VPS 托管"; else doctor_fail "客户端规则集缺失或损坏"; fi
+            if rule_sets_ready; then
+                doctor_pass "2 个客户端规则集已由 VPS 托管"
+                local now_ts file_ts age_days rtag
+                now_ts="$(date +%s)"
+                for rtag in "${RULE_SET_TAGS[@]}"; do
+                    file_ts="$(stat -c '%Y' "$RULES_DIR/$rtag.srs" 2>/dev/null || echo "$now_ts")"
+                    age_days=$(( (now_ts - file_ts) / 86400 ))
+                    if (( age_days >= 7 )); then
+                        doctor_warn "规则集 ${rtag}.srs 已 ${age_days} 天未更新；请检查 sb-rules.timer 与 journalctl -u sb-rules.service"
+                    fi
+                done
+            else
+                doctor_fail "客户端规则集缺失或损坏"
+            fi
             if systemctl is-active --quiet sb-rules.timer; then doctor_pass "规则集自动更新 timer active"; else doctor_warn "规则集自动更新 timer 未启用"; fi
         fi
         cp -- "$APPLIED_STATE" "$tmp/state.json"
@@ -2644,11 +2822,41 @@ cmd_doctor() {
     if ss -H -ltn "sport = :${reality_port}" | grep -q .; then doctor_pass "Reality TCP 端口正在监听"; else doctor_fail "Reality TCP 端口未监听"; fi
     if ss -H -lun "sport = :${hy2_port}" | grep -q .; then doctor_pass "Hysteria2 UDP 端口正在监听"; else doctor_fail "Hysteria2 UDP 端口未监听"; fi
     if ss -H -ltn "sport = :${subscription_port}" | grep -q .; then doctor_pass "订阅 HTTP 端口正在监听"; else doctor_fail "订阅 HTTP 端口未监听"; fi
-    if target_supports_reality "$(jq -r '.reality.target' "$live_state_file")"; then
+    local live_target live_fp live_fp_note probe_json probe_line
+    live_target="$(jq -r '.reality.target' "$live_state_file")"
+    live_fp="$(jq -r '.reality.fingerprint' "$live_state_file")"
+    if target_supports_reality "$live_target"; then
         doctor_pass "Reality 目标站支持 TLS 1.3 + ALPN h2"
+        probe_json="$(probe_reality_targets "$live_target" 2>/dev/null || true)"
+        if [[ -n "$probe_json" ]]; then
+            probe_line="$(python3 - "$probe_json" <<'PY' 2>/dev/null || true
+import json, sys
+data = json.loads(sys.argv[1])[0]
+if data["ok"] == data["total"]:
+    print(f"PASS|{data['ok']}/{data['total']} 中位 {data['median_ms']:.1f} ms（{data['min_ms']:.1f}–{data['max_ms']:.1f} ms）")
+elif data["ok"] > 0:
+    print(f"WARN|{data['ok']}/{data['total']} 中位 {data['median_ms']:.1f} ms（存在波动）")
+else:
+    print(f"WARN|0/{data['total']} 探测失败：{data['error']}")
+PY
+)"
+            case "$probe_line" in
+                PASS\|*) doctor_pass "Reality 目标站连续探测：${probe_line#PASS|}" ;;
+                WARN\|*) doctor_warn "Reality 目标站连续探测：${probe_line#WARN|}" ;;
+            esac
+        fi
     else
         doctor_fail "Reality 目标站当前未通过 TLS 1.3 + ALPN h2 测试"
     fi
+    live_fp_note="$(fingerprint_advisory "$live_fp" || true)"
+    case "$live_fp" in
+        random|randomized|randomizednoalpn)
+            doctor_warn "uTLS 指纹 ${live_fp}：${live_fp_note#注意：}"
+            ;;
+        *)
+            [[ -n "$live_fp_note" ]] && say "[INFO] 当前 uTLS 指纹 ${live_fp}（${live_fp_note#提示：}）"
+            ;;
+    esac
     if (( DOCTOR_FAILURES > 0 )); then
         say "诊断完成：${DOCTOR_FAILURES} 项失败。"
         return 1
@@ -2767,7 +2975,13 @@ cmd_sync() {
     if ! grep -q 'SB - self-contained sing-box deployment manager for Ubuntu 24.04 LTS' "$tmp"; then
         die "下载到的文件不是 SB 脚本；当前脚本和订阅未变更。"
     fi
-    say "已下载最新 sb.sh，开始同步原文件并重新生成订阅..."
+    local new_ver
+    new_ver="$(sed -n 's/^readonly SB_VERSION="\([^"]*\)".*/\1/p' "$tmp" | head -n 1 || true)"
+    if [[ -n "$new_ver" ]]; then
+        say "已下载最新 sb.sh（${SB_VERSION} -> ${new_ver}），开始同步原文件并重新生成订阅..."
+    else
+        say "已下载最新 sb.sh，开始同步原文件并重新生成订阅..."
+    fi
     bash "$tmp" install ||
         die "更新失败；请运行 sb doctor 检查，必要时重新执行 sudo bash sb.sh install。"
     ok "原文件已同步，订阅已重新生成。"
@@ -2791,7 +3005,7 @@ SB - Ubuntu 24.04 单机 sing-box 一键部署工具
   sb status                        查看服务、端口和待发布状态
   sb restart                       校验配置并重启 sing-box 服务
   sb links                         显示三条含 token 的订阅链接
-  sb target test [host]            测试一个或全部 Reality 目标站
+  sb target test [host ...]        多轮探测并排序 Reality 目标站（延迟与成功率）
   sb creds                         明确显示 UUID、密码、token、私钥
   sb logs <sing-box|caddy> [行数]  查看 systemd 日志
   sb rules refresh                 更新分流模式（刷新规则集）
@@ -2810,6 +3024,8 @@ client set 支持：
 
 说明：
   client set/rotate 默认修改后立即 apply；--no-apply 只改 state。
+  单变量指纹切换：sb client set fingerprint <chrome|firefox|safari|edge|ios|qq>
+  注意：ios/edge/qq 兼容本 sing-box 服务端，但勿照搬到 Xray 26.9.8+ 服务端。
   修改 target 会先测试 TLS 1.3 + ALPN h2；SB_FORCE=1 可跳过该测试。
   修改 hy2-sni 或 rotate cert 只标记 cert_pending；下一次发布才生成证书。
   发布前自动快照，失败自动回滚；成功快照最多保留 10 个。
@@ -2846,9 +3062,9 @@ menu_credentials() {
         say ""
         say "凭据与安全"
         say "  1) 查看凭据（会在当前终端明文显示）"
-        say "  2) 轮换 UUID"
+        say "  2) 轮换 UUID（节点凭据泄露；客户端需刷新订阅）"
         say "  3) 轮换 Hysteria2 密码"
-        say "  4) 轮换订阅 token"
+        say "  4) 轮换订阅 token（链接外泄；不断已导入节点）"
         say "  5) 轮换 Hysteria2 证书"
         say "  0) 返回"
         read -r -p "选择: " choice || return 0
@@ -2941,6 +3157,75 @@ menu_restart_singbox() {
     fi
 }
 
+menu_reality_tuning() {
+    local choice raw_hosts host target fp confirm fp_choice
+    local -a host_list=()
+    while true; do
+        say ""
+        say "Reality 目标站测试与指纹切换"
+        say "  当前目标站：$(jq -r '.reality.target' "$STATE_FILE")"
+        say "  当前指纹：  $(jq -r '.reality.fingerprint' "$STATE_FILE")"
+        say "  1) 测试全部候选目标站（3 次探测，显示延迟 ms 与成功率）"
+        say "  2) 测试自定义目标站（空格分隔可测多个）"
+        say "  3) 切换 Reality 目标站（单变量修改并立即发布）"
+        say "  4) 切换 Reality uTLS 指纹（单变量修改并立即发布）"
+        say "  0) 返回"
+        read -r -p "选择: " choice || return 0
+        case "$choice" in
+            1) cmd_target_test || true ;;
+            2)
+                read -r -p "输入域名（空格分隔）: " raw_hosts || return 0
+                if [[ -n "$raw_hosts" ]]; then
+                    read -r -a host_list <<< "$raw_hosts"
+                    if [[ ${#host_list[@]} -gt 0 ]]; then
+                        ( cmd_target_test "${host_list[@]}" ) || true
+                    fi
+                fi
+                ;;
+            3)
+                read -r -p "新 Reality 目标站域名: " target || return 0
+                if [[ -z "$target" ]]; then
+                    continue
+                fi
+                if ! validate_hostname "$target"; then
+                    warn "目标站不是合法主机名。"
+                    continue
+                fi
+                read -r -p "将验证 TLS 1.3 + ALPN h2 并立即发布；继续？[y/N] " confirm || return 0
+                if [[ "${confirm,,}" == "y" || "${confirm,,}" == "yes" ]]; then
+                    with_lock cmd_client_set target "$target" || true
+                fi
+                ;;
+            4)
+                say "  1) chrome  （默认；sing-box ${SING_BOX_VERSION} 为 Chrome 133 + ML-KEM 两段握手）"
+                say "  2) firefox （与 Xray 一致；单变量对比推荐）"
+                say "  3) safari  （与 Xray 一致；单变量对比推荐）"
+                say "  4) edge    （单包小指纹，兼容本服务端；勿用于 Xray 26.9.8+）"
+                say "  5) ios     （单包小指纹，兼容本服务端；勿用于 Xray 26.9.8+）"
+                say "  6) qq      （单包小指纹，兼容本服务端；勿用于 Xray 26.9.8+）"
+                say "  0) 取消"
+                read -r -p "选择指纹: " fp_choice || return 0
+                case "$fp_choice" in
+                    1) fp="chrome" ;;
+                    2) fp="firefox" ;;
+                    3) fp="safari" ;;
+                    4) fp="edge" ;;
+                    5) fp="ios" ;;
+                    6) fp="qq" ;;
+                    0) continue ;;
+                    *) warn "无效选择。"; continue ;;
+                esac
+                read -r -p "确认切换指纹为 ${fp} 并立即发布？[y/N] " confirm || return 0
+                if [[ "${confirm,,}" == "y" || "${confirm,,}" == "yes" ]]; then
+                    with_lock cmd_client_set fingerprint "$fp" || true
+                fi
+                ;;
+            0) return 0 ;;
+            *) warn "无效选择。" ;;
+        esac
+    done
+}
+
 show_menu() {
     require_runtime
     require_state
@@ -2952,7 +3237,7 @@ show_menu() {
         say "  2) 服务端配置（凭据已隐藏）"
         say "  3) 三条订阅链接"
         say "  4) 发布与回滚"
-        say "  5) 目标站测试"
+        say "  5) 目标站测试与指纹切换"
         say "  6) 凭据与安全"
         say "  7) 日志与诊断"
         say "  8) 更新分流模式（刷新规则集）"
@@ -2967,7 +3252,7 @@ show_menu() {
             2) server_config_redacted || true ;;
             3) cmd_links || true ;;
             4) menu_publish ;;
-            5) cmd_target_test || true ;;
+            5) menu_reality_tuning ;;
             6) menu_credentials ;;
             7)
                 say "  1) sing-box 日志"
@@ -3014,7 +3299,7 @@ main() {
         restart) with_lock cmd_restart "$@" ;;
         links) cmd_links "$@" ;;
         target)
-            [[ "${1:-}" == "test" ]] || die "用法：sb target test [host]"
+            [[ "${1:-}" == "test" ]] || die "用法：sb target test [host ...]"
             shift
             cmd_target_test "$@"
             ;;
