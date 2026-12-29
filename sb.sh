@@ -8,7 +8,7 @@
 set -Eeuo pipefail
 umask 077
 
-readonly SB_VERSION="1.2.1"
+readonly SB_VERSION="1.2.2"
 readonly SB_SCRIPT_UPDATE_URL_DEFAULT="https://raw.githubusercontent.com/Chaobin8/my-singbox-setup/main/sb.sh"
 readonly SB_SCRIPT_UPDATE_FALLBACK_DEFAULT="https://testingcf.jsdelivr.net/gh/Chaobin8/my-singbox-setup@main/sb.sh"
 readonly SING_BOX_VERSION="1.14.11"
@@ -78,6 +78,16 @@ with_lock() {
         export SB_LOCK_HELD=1
         "$@"
     )
+}
+
+run_sb_action() {
+    [[ -x "$SELF_PATH" ]] || { warn "未找到可执行文件：$SELF_PATH"; return 1; }
+    local rc=0
+    "$SELF_PATH" "$@" || rc=$?
+    if (( rc != 0 )); then
+        warn "操作失败（退出码 ${rc}）；请查看日志或运行 sb doctor。"
+    fi
+    return "$rc"
 }
 
 make_tmp() {
@@ -1865,10 +1875,10 @@ PY
 }
 
 create_snapshot() {
-    local snapshot="$1" id="$2" temporary
+    local snapshot="$1" id="$2" state_source="${3:-$STATE_FILE}" temporary
     [[ ! -e "$snapshot" ]] || return 1
     install -d -m 700 -o root -g root "$snapshot"
-    cp -- "$STATE_FILE" "$snapshot/state.json" || return 1
+    cp -- "$state_source" "$snapshot/state.json" || return 1
     cp -- "$APPLIED_STATE" "$snapshot/applied-state.json" || return 1
     cp -- "$SERVER_CONFIG" "$snapshot/config.json" || return 1
     cp -- "$CADDYFILE" "$snapshot/Caddyfile" || return 1
@@ -1924,7 +1934,7 @@ reset_subscription_directory() {
 restore_snapshot_payload() {
     local snapshot="$1" restore_dir
     snapshot_validate "$snapshot" || return 1
-    atomic_install_file "$snapshot/state.json" "$STATE_FILE" 600 root root || return 1
+    atomic_install_file "$snapshot/applied-state.json" "$STATE_FILE" 600 root root || return 1
     atomic_install_file "$snapshot/applied-state.json" "$APPLIED_STATE" 600 root root || return 1
     atomic_install_file "$snapshot/config.json" "$SERVER_CONFIG" 600 root root || return 1
     atomic_install_file "$snapshot/Caddyfile" "$CADDYFILE" 644 root root || return 1
@@ -1994,13 +2004,84 @@ check_subscriptions_http() {
     return 1
 }
 
+probe_client_outbound() {
+    local tag="$1" render_dir="$2" port config log pid rc=1 attempt
+    port="$(python3 - <<'PY'
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1])
+s.close()
+PY
+)" || return 1
+    config="$(make_tmp)/probe-${tag}.json"
+    log="$(make_tmp)/probe-${tag}.log"
+    jq --arg tag "$tag" --argjson port "$port" '
+        {log:{level:"error"},
+         inbounds:[{type:"mixed",tag:"probe-in",listen:"127.0.0.1",listen_port:$port}],
+         outbounds:[.outbounds[] | select(.tag == $tag) | .server = "127.0.0.1"],
+         route:{final:$tag}}
+    ' "$render_dir/sing-box.json" > "$config" || return 1
+    "$SING_BOX_BIN" check -c "$config" >/dev/null 2>&1 || return 1
+    "$SING_BOX_BIN" run -c "$config" >"$log" 2>&1 &
+    pid=$!
+    for attempt in 1 2 3 4 5 6 7 8 9 10; do
+        if env -u NO_PROXY -u no_proxy curl -fsS -x "http://127.0.0.1:${port}" \
+            --connect-timeout 2 --max-time 5 -o /dev/null \
+            http://www.gstatic.com/generate_204 2>/dev/null; then
+            rc=0
+            break
+        fi
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.5
+    done
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    if [[ "$rc" != "0" ]]; then
+        warn "客户端探测 ${tag} 失败；${log}：$(tail -n 2 "$log" 2>/dev/null | tr '\n' ' ')"
+    fi
+    return "$rc"
+}
+
+verify_client_protocols() {
+    local render_dir="$1" tag
+    for tag in reality hysteria2; do
+        probe_client_outbound "$tag" "$render_dir" || return 1
+    done
+    return 0
+}
+
+check_live_service_stability() {
+    local state_file="$1" reality_port hy2_port sub_port
+    reality_port="$(jq -r '.reality.listen_port' "$state_file")"
+    hy2_port="$(jq -r '.hysteria2.listen_port' "$state_file")"
+    sub_port="$(jq -r '.subscription.port' "$state_file")"
+    wait_service_active sing-box.service || return 1
+    wait_service_active caddy.service || return 1
+    sleep 2
+    systemctl is-active --quiet sing-box.service || return 1
+    systemctl is-active --quiet caddy.service || return 1
+    ss -H -ltn "sport = :${reality_port}" | grep -q . || return 1
+    ss -H -lun "sport = :${hy2_port}" | grep -q . || return 1
+    ss -H -ltn "sport = :${sub_port}" | grep -q . || return 1
+}
+
 deploy_render_dir() {
-    local work_dir="$1" final_state="$2" has_new_cert="$3"
-    local token publish_root new_dir old_dir item base
+    local work_dir="$1" final_state="$2" has_new_cert="$3" cert_source_dir="${4:-$1}"
+    local token publish_root new_dir old_dir item base cert_pub key_pub cert_meta
     token="$(jq -r '.subscription.token' "$final_state")"
     if [[ "$has_new_cert" == "1" ]]; then
-        atomic_install_file "$work_dir/hy2.key" "$HY2_KEY" 600 root root || return 1
-        atomic_install_file "$work_dir/hy2.crt" "$HY2_CERT" 600 root root || return 1
+        [[ -s "$cert_source_dir/hy2.key" && -s "$cert_source_dir/hy2.crt" ]] || return 1
+        cert_pub="$(make_tmp)/cert.pub"
+        key_pub="$(make_tmp)/key.pub"
+        cert_meta="$(make_tmp)/cert-meta.json"
+        openssl x509 -in "$cert_source_dir/hy2.crt" -pubkey -noout > "$cert_pub" 2>/dev/null || return 1
+        openssl pkey -in "$cert_source_dir/hy2.key" -pubout > "$key_pub" 2>/dev/null || return 1
+        cmp -s -- "$cert_pub" "$key_pub" || return 1
+        certificate_metadata "$cert_source_dir/hy2.crt" "$cert_meta" || return 1
+        jq -e --slurpfile meta "$cert_meta"             '.hysteria2.cert_sha256 == $meta[0].cert_sha256 and .hysteria2.cert_public_key_sha256 == $meta[0].cert_public_key_sha256'             "$final_state" >/dev/null || return 1
+        atomic_install_file "$cert_source_dir/hy2.key" "$HY2_KEY" 600 root root || return 1
+        atomic_install_file "$cert_source_dir/hy2.crt" "$HY2_CERT" 600 root root || return 1
     fi
     atomic_install_file "$work_dir/config.json" "$SERVER_CONFIG" 600 root root || return 1
     atomic_install_file "$work_dir/Caddyfile" "$CADDYFILE" 644 root root || return 1
@@ -2035,6 +2116,8 @@ deploy_render_dir() {
     wait_service_active sing-box.service || return 1
     wait_service_active caddy.service || return 1
     check_subscriptions_http "$final_state" || return 1
+    check_live_service_stability "$final_state" || return 1
+    verify_client_protocols "$work_dir" || return 1
 
     atomic_install_file "$final_state" "$STATE_FILE" 600 root root || return 1
     atomic_install_file "$final_state" "$APPLIED_STATE" 600 root root || return 1
@@ -2042,7 +2125,7 @@ deploy_render_dir() {
 }
 
 verify_live_services() {
-    local state_file="$1"
+    local state_file="$1" verify_dir
     systemctl restart sing-box.service || return 1
     systemctl restart caddy.service || return 1
     wait_service_active sing-box.service || return 1
@@ -2050,7 +2133,11 @@ verify_live_services() {
     [[ -f "$SERVER_CONFIG" && ! -L "$SERVER_CONFIG" ]] || return 1
     "$SING_BOX_BIN" check -c "$SERVER_CONFIG" >/dev/null 2>&1 || return 1
     caddy validate --config "$CADDYFILE" --adapter caddyfile >/dev/null 2>&1 || return 1
-    check_subscriptions_http "$state_file"
+    check_subscriptions_http "$state_file" || return 1
+    check_live_service_stability "$state_file" || return 1
+    verify_dir="$(make_tmp)/verify"
+    render_state "$state_file" "$verify_dir" || return 1
+    verify_client_protocols "$verify_dir" || return 1
 }
 
 restore_and_verify() {
@@ -2084,6 +2171,59 @@ prune_snapshots() {
             fi
         done
     fi
+}
+
+cleanup_failed_initial_publish() {
+    local manifest="$ORIGINAL_BACKUP/original-manifest.json"
+    local caddy_original=false sing_box_original=false restore_caddy=false manifest_valid=0
+    local temp
+    systemctl disable --now sing-box.service 2>/dev/null || true
+    systemctl stop caddy.service 2>/dev/null || true
+    if [[ -d "$ORIGINAL_BACKUP" && ! -L "$ORIGINAL_BACKUP" &&
+        -f "$manifest" && ! -L "$manifest" ]] &&
+        jq -e '(.schema == 1) and ((.caddyfile_present | type) == "boolean") and ((.sing_box_path_present | type) == "boolean")' \
+            "$manifest" >/dev/null 2>&1; then
+        caddy_original="$(jq -r '.caddyfile_present' "$manifest")"
+        sing_box_original="$(jq -r '.sing_box_path_present' "$manifest")"
+        manifest_valid=1
+    fi
+    if [[ "$manifest_valid" == "1" ]]; then
+        if [[ "$sing_box_original" == "true" ]]; then
+            rm -rf -- "$SERVER_CONFIG_DIR"
+            cp -a -- "$ORIGINAL_BACKUP/sing-box" "$SERVER_CONFIG_DIR" || {
+                warn "首次失败后恢复原始 /etc/sing-box 备份失败。"
+                return 1
+            }
+        else
+            rm -rf -- "$SERVER_CONFIG_DIR"
+        fi
+        if [[ "$caddy_original" == "true" ]]; then
+            cp -a -- "$ORIGINAL_BACKUP/Caddyfile" "$CADDYFILE" || {
+                warn "首次失败后恢复原始 Caddyfile 失败。"
+                return 1
+            }
+            restore_caddy=true
+        else
+            rm -f -- "$CADDYFILE"
+        fi
+    else
+        warn "无法验证安装前备份；停止服务并保留现有配置，未删除原文件。"
+    fi
+    reset_subscription_directory || warn "首次失败后清理订阅目录失败。"
+    rm -f -- "$APPLIED_STATE" 2>/dev/null || true
+    if [[ -f "$STATE_FILE" && ! -L "$STATE_FILE" ]]; then
+        temp="$(make_tmp)/state-recovery.json"
+        if jq '.hysteria2.cert_pending = true' "$STATE_FILE" > "$temp" 2>/dev/null; then
+            chmod 600 "$temp"
+            atomic_install_file "$temp" "$STATE_FILE" 600 root root || true
+        fi
+    fi
+    systemctl daemon-reload 2>/dev/null || true
+    if [[ "$restore_caddy" == "true" ]]; then
+        systemctl enable --now caddy.service >/dev/null 2>&1 ||
+            warn "原始 Caddyfile 已恢复，但 Caddy 启动失败。"
+    fi
+    return 0
 }
 
 perform_apply() {
@@ -2122,14 +2262,14 @@ perform_apply() {
     if [[ -f "$APPLIED_STATE" && ! -L "$APPLIED_STATE" ]]; then
         snapshot_id="$(snapshot_id_new)"
         snapshot_dir="$SNAPSHOT_ROOT/$snapshot_id"
-        create_snapshot "$snapshot_dir" "$snapshot_id" ||
+        create_snapshot "$snapshot_dir" "$snapshot_id" "$APPLIED_STATE" ||
             die "无法创建发布前快照；为保护当前版本，已中止发布。"
         had_snapshot=1
     elif [[ "$allow_initial" != "1" ]]; then
         die "尚无成功发布的版本；请重新运行 sudo bash sb.sh install 恢复。"
     fi
 
-    if deploy_render_dir "$work_dir/render" "$final_state" "$cert_generated"; then
+    if deploy_render_dir "$work_dir/render" "$final_state" "$cert_generated" "$work_dir"; then
         if ! install_rules_timer; then
             warn "规则集自动更新定时器安装失败；可稍后重跑 sudo bash sb.sh install。"
         fi
@@ -2150,7 +2290,8 @@ perform_apply() {
         fi
         die "发布失败，而且自动回滚后的服务检查也未通过；请立即运行 sb doctor 并保留 /var/backups/sb。"
     fi
-    die "首次发布失败。state.json 已保留且不会标记为成功；修复原因后重新运行 sudo bash sb.sh install。"
+    cleanup_failed_initial_publish || warn "首次发布失败后的清理未完全成功。"
+    die "首次发布失败；已停止生成的服务、清理订阅并尝试恢复安装前配置。state.json 已保留；修复后重新运行 sudo bash sb.sh install。"
 }
 
 cmd_apply() {
@@ -2270,6 +2411,54 @@ latest_snapshot() {
     printf '%s\n' "${snapshots[@]}" | sort -r | head -n 1
 }
 
+credential_diff_labels() {
+    local current="$1" target="$2" path label
+    while IFS='|' read -r path label; do
+        if ! jq -e --slurpfile current "$current" --arg path "$path" \
+            'getpath($path | split(".")) == ($current[0] | getpath($path | split(".")))' \
+            "$target" >/dev/null 2>&1; then
+            printf '%s\n' "$label"
+        fi
+    done <<'EOF'
+reality.uuid|Reality UUID
+reality.short_id|Reality short_id
+reality.public_key|Reality 公钥
+reality.private_key|Reality 私钥
+hysteria2.password|Hysteria2 密码
+hysteria2.cert_sha256|Hysteria2 证书
+hysteria2.cert_public_key_sha256|Hysteria2 证书公钥
+hysteria2.sni|Hysteria2 SNI
+subscription.token|订阅 token
+EOF
+}
+
+rollback_keep_credentials() {
+    local selected="$1"
+    local target="$selected/applied-state.json" current="$APPLIED_STATE" merged
+    [[ -f "$current" && ! -L "$current" ]] || return 1
+    jq -e --slurpfile current "$current" \
+        '.hysteria2.sni == $current[0].hysteria2.sni' "$target" >/dev/null 2>&1 || return 1
+    merged="$(make_tmp)/rollback-state.json"
+    jq --slurpfile current "$current" '
+        .reality.uuid = $current[0].reality.uuid |
+        .reality.short_id = $current[0].reality.short_id |
+        .reality.public_key = $current[0].reality.public_key |
+        .reality.private_key = $current[0].reality.private_key |
+        .hysteria2.password = $current[0].hysteria2.password |
+        .hysteria2.cert_sha256 = $current[0].hysteria2.cert_sha256 |
+        .hysteria2.cert_public_key_sha256 = $current[0].hysteria2.cert_public_key_sha256 |
+        .hysteria2.cert_pending = false |
+        .subscription.token = $current[0].subscription.token
+    ' "$target" > "$merged" || return 1
+    chmod 600 "$merged"
+    atomic_install_file "$merged" "$STATE_FILE" 600 root root || return 1
+    if perform_apply 0; then
+        return 0
+    fi
+    atomic_install_file "$APPLIED_STATE" "$STATE_FILE" 600 root root || true
+    return 1
+}
+
 cmd_rollback() {
     require_runtime
     if [[ $# -eq 1 && "$1" == "--list" ]]; then
@@ -2277,7 +2466,7 @@ cmd_rollback() {
         return 0
     fi
     [[ $# -le 1 ]] || die "用法：sb rollback [快照] | sb rollback --list"
-    local requested="${1:-}" selected txn safe_snapshot safe_id
+    local requested="${1:-}" selected txn safe_snapshot safe_id draft_file snapshot_state_source
     if [[ -z "$requested" ]]; then
         requested="$(latest_snapshot)" || die "没有可用快照。"
     fi
@@ -2287,12 +2476,43 @@ cmd_rollback() {
     [[ -d "$selected" && ! -L "$selected" ]] || die "指定快照不存在。"
     snapshot_validate "$selected" || die "指定快照不完整或已损坏，未恢复任何文件。"
 
+    if [[ -f "$APPLIED_STATE" && ! -L "$APPLIED_STATE" ]] && ! cmp -s -- "$STATE_FILE" "$APPLIED_STATE"; then
+        draft_file="$SNAPSHOT_ROOT/unpublished-state-$(snapshot_id_new).json"
+        cp -- "$STATE_FILE" "$draft_file" || die "无法保存未发布草稿；回滚已中止。"
+        chmod 600 "$draft_file"
+        say "检测到未发布修改；草稿已保存到 $draft_file"
+    fi
+
+    local credential_labels keep_current
+    credential_labels="$(credential_diff_labels "$APPLIED_STATE" "$selected/applied-state.json" 2>/dev/null || true)"
+    if [[ -n "$credential_labels" ]]; then
+        credential_labels="${credential_labels//$'\n'/、}"
+        say "注意：回滚会恢复旧凭据：${credential_labels}"
+        if [[ ! -t 0 ]]; then
+            die "当前凭据与目标快照不同；非交互模式拒绝回滚。"
+        fi
+        read -r -p "是否保留当前凭据并仅恢复旧配置、重新生成？[y/N] " keep_current || return 0
+        if [[ "${keep_current,,}" == "y" || "${keep_current,,}" == "yes" ]]; then
+            if rollback_keep_credentials "$selected"; then
+                ok "已保留当前凭据并恢复旧配置，服务检查通过。"
+                return 0
+            fi
+            warn "无法自动保留当前凭据（通常是 Hysteria2 SNI 不同或发布失败）；继续回滚将使用旧凭据。"
+        fi
+        read -r -p "仍使用目标快照中的旧凭据回滚？[y/N] " keep_current || return 0
+        [[ "${keep_current,,}" == "y" || "${keep_current,,}" == "yes" ]] || die "已取消回滚。"
+    fi
+
     txn="$(mktemp -d /var/backups/sb/.txn.XXXXXXXX)"
     chmod 700 "$txn"
     safe_id="rollback-$(snapshot_id_new)"
     safe_snapshot="$txn/current"
     local have_safe=0
-    if create_snapshot "$safe_snapshot" "$safe_id"; then
+    snapshot_state_source="$STATE_FILE"
+    if [[ -f "$APPLIED_STATE" && ! -L "$APPLIED_STATE" ]]; then
+        snapshot_state_source="$APPLIED_STATE"
+    fi
+    if create_snapshot "$safe_snapshot" "$safe_id" "$snapshot_state_source"; then
         have_safe=1
     else
         rm -rf -- "$safe_snapshot"
@@ -2379,10 +2599,14 @@ cmd_restart() {
 cmd_links() {
     [[ $# -eq 0 ]] || die "用法：sb links"
     require_state
+    require_applied
+    if ! cmp -s -- "$STATE_FILE" "$APPLIED_STATE"; then
+        warn "state.json 有未发布修改；以下链接按已发布版本显示。"
+    fi
     local public_ip port token
-    public_ip="$(jq -r '.public_ip' "$STATE_FILE")"
-    port="$(jq -r '.subscription.port' "$STATE_FILE")"
-    token="$(jq -r '.subscription.token' "$STATE_FILE")"
+    public_ip="$(jq -r '.public_ip' "$APPLIED_STATE")"
+    port="$(jq -r '.subscription.port' "$APPLIED_STATE")"
+    token="$(jq -r '.subscription.token' "$APPLIED_STATE")"
     say "SFA / SFW  sing-box.json：    http://${public_ip}:${port}/${token}/sing-box.json"
     say "FlClash         mihomo.yaml： http://${public_ip}:${port}/${token}/mihomo.yaml"
     say "Shadowrocket    shadowrocket.txt：http://${public_ip}:${port}/${token}/shadowrocket.txt"
@@ -2917,24 +3141,28 @@ cmd_uninstall() {
     esac
     [[ "$EUID" -eq 0 ]] || die "请使用 sudo 运行卸载。"
 
-    if [[ ! -f "$STATE_FILE" && ! -f "$manifest" && ! -x "$SELF_PATH" && ! -d "$SB_LIB_DIR" ]]; then
-        die "未发现 SB 安装痕迹。"
+    [[ -f "$STATE_FILE" && ! -L "$STATE_FILE" ]] ||
+        die "未发现有效 /etc/sb/state.json；拒绝卸载。"
+    validate_state_file "$STATE_FILE" || die "state.json 校验失败；拒绝卸载。"
+    require_private_file "$STATE_FILE" 600
+    [[ -d "$ORIGINAL_BACKUP" && ! -L "$ORIGINAL_BACKUP" ]] ||
+        die "原始配置备份目录缺失或不是普通目录；拒绝卸载。"
+    [[ -f "$manifest" && ! -L "$manifest" ]] ||
+        die "安装前备份清单缺失；拒绝卸载。"
+    jq -e '(.schema == 1) and ((.caddyfile_present | type) == "boolean") and ((.sing_box_path_present | type) == "boolean")' "$manifest" >/dev/null ||
+        die "安装前备份清单不完整或格式错误；拒绝卸载。"
+    caddy_original="$(jq -r '.caddyfile_present' "$manifest")" ||
+        die "无法读取安装前备份清单。"
+    sing_box_original="$(jq -r '.sing_box_path_present' "$manifest")" ||
+        die "无法读取安装前备份清单。"
+    if [[ "$caddy_original" == "true" ]]; then
+        [[ -f "$ORIGINAL_BACKUP/Caddyfile" && ! -L "$ORIGINAL_BACKUP/Caddyfile" ]] ||
+            die "原始 Caddyfile 备份缺失或不是普通文件，卸载中止。"
+        restore_caddy=true
     fi
-
-    if [[ -f "$manifest" ]]; then
-        caddy_original="$(jq -r '.caddyfile_present // false' "$manifest")" ||
-            die "无法读取安装前备份清单。"
-        sing_box_original="$(jq -r '.sing_box_path_present // false' "$manifest")" ||
-            die "无法读取安装前备份清单。"
-        if [[ "$caddy_original" == "true" ]]; then
-            [[ -f "$ORIGINAL_BACKUP/Caddyfile" ]] ||
-                die "原始 Caddyfile 备份缺失，卸载中止。"
-            restore_caddy=true
-        fi
-        if [[ "$sing_box_original" == "true" ]]; then
-            [[ -d "$ORIGINAL_BACKUP/sing-box" ]] ||
-                die "原始 /etc/sing-box 备份缺失，卸载中止。"
-        fi
+    if [[ "$sing_box_original" == "true" ]]; then
+        [[ -d "$ORIGINAL_BACKUP/sing-box" && ! -L "$ORIGINAL_BACKUP/sing-box" ]] ||
+            die "原始 /etc/sing-box 备份缺失或不是普通目录，卸载中止。"
     fi
 
     if [[ "$assume_yes" != "1" ]]; then
@@ -3073,11 +3301,11 @@ menu_publish() {
         say "  0) 返回"
         read -r -p "选择: " choice || return 0
         case "$choice" in
-            1) with_lock cmd_apply || true ;;
+            1) run_sb_action apply || true ;;
             2) cmd_rollback_list || true ;;
             3)
                 read -r -p "快照名称: " snapshot || return 0
-                if [[ -n "$snapshot" ]]; then with_lock cmd_rollback "$snapshot" || true; fi
+                if [[ -n "$snapshot" ]]; then run_sb_action rollback "$snapshot" || true; fi
                 ;;
             0) return 0 ;;
             *) warn "无效选择。" ;;
@@ -3108,7 +3336,7 @@ menu_credentials() {
                 esac
                 read -r -p "将修改 state 并立即发布；继续？[y/N] " confirm || return 0
                 if [[ "${confirm,,}" == "y" || "${confirm,,}" == "yes" ]]; then
-                    with_lock cmd_client_rotate "$kind" || true
+                    run_sb_action client rotate "$kind" || true
                 fi
                 ;;
             0) return 0 ;;
@@ -3163,7 +3391,7 @@ menu_ports() {
                 fi
                 read -r -p "确认修改并立即发布？[y/N] " confirm || return 0
                 if [[ "${confirm,,}" == "y" || "${confirm,,}" == "yes" ]]; then
-                    if with_lock cmd_client_set "$key" "$port"; then
+                    if run_sb_action client set "$key" "$port"; then
                         if [[ "$key" == "subscription-port" ]]; then
                             say "订阅端口已修改；请用菜单 3 查看新的订阅链接。"
                         else
@@ -3182,7 +3410,7 @@ menu_restart_singbox() {
     local confirm
     read -r -p "重启 sing-box 会短暂中断代理；继续？[y/N] " confirm || return 0
     if [[ "${confirm,,}" == "y" || "${confirm,,}" == "yes" ]]; then
-        with_lock cmd_restart || true
+        run_sb_action restart || true
     fi
 }
 
@@ -3222,7 +3450,7 @@ menu_reality_tuning() {
                 fi
                 read -r -p "将验证 TLS 1.3 + ALPN h2 并立即发布；继续？[y/N] " confirm || return 0
                 if [[ "${confirm,,}" == "y" || "${confirm,,}" == "yes" ]]; then
-                    with_lock cmd_client_set target "$target" || true
+                    run_sb_action client set target "$target" || true
                 fi
                 ;;
             4)
@@ -3246,7 +3474,7 @@ menu_reality_tuning() {
                 esac
                 read -r -p "确认切换指纹为 ${fp} 并立即发布？[y/N] " confirm || return 0
                 if [[ "${confirm,,}" == "y" || "${confirm,,}" == "yes" ]]; then
-                    with_lock cmd_client_set fingerprint "$fp" || true
+                    run_sb_action client set fingerprint "$fp" || true
                 fi
                 ;;
             0) return 0 ;;
@@ -3299,8 +3527,8 @@ show_menu() {
                     3) cmd_doctor || true ;;
                 esac
                 ;;
-            8) with_lock cmd_rules refresh || true ;;
-            9) with_lock cmd_apply || true ;;
+            8) run_sb_action rules refresh || true ;;
+            9) run_sb_action apply || true ;;
             10) menu_ports ;;
             11) menu_restart_singbox ;;
             12) cmd_help ;;
