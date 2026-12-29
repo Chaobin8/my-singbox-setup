@@ -6,11 +6,13 @@
 
 ## 版本基线与协议说明
 
-- 当前脚本版本：`SB 1.2.0`，锁定官方稳定版 `sing-box 1.14.11`（校验 amd64 / arm64 SHA256），不自动追 `1.15.0-beta.*`。
-- 保持纯 IPv4（服务端与 Caddy 监听 `0.0.0.0`、`dns.strategy: ipv4_only`、sysctl 禁用 IPv6）且不部署公网明文面板。部分国内家宽 IPv4 NAT 存在并发连接数限制（约 400–800）；本项目为避免 IPv6 泄露及 IPv6 443 封锁风险，仍默认彻底禁用 IPv6。
+> 以下协议实现、指纹和网络环境判断属于版本相关的经验说明，具体行为会随 sing-box/Xray 版本、地区和运营商变化，请以实际测试为准。
+
+- 当前脚本版本：`SB 1.2.1`，锁定官方稳定版 `sing-box 1.14.11`（校验 amd64 / arm64 SHA256），不自动追 `1.15.0-beta.*`。
+- 保持纯 IPv4（服务端与 Caddy 监听 `0.0.0.0`、`dns.strategy: ipv4_only`、sysctl 禁用 IPv6）且不部署公网明文面板。部分国内家宽 IPv4 NAT 可能存在并发连接数限制（具体数值因网络而异）；本项目为避免 IPv6 泄露及 IPv6 443 封锁风险，仍默认彻底禁用 IPv6。
 - **VLESS + REALITY + Vision**：严禁叠加 `multiplex` / `smux` / `mux`，脚本会在生成校验和 `doctor` 中强校验。
-- **uTLS 指纹差异与单变量排查**：`sing-box 1.14.11` 的 `chrome` 指纹仍映射 **Chrome 133**（含 `X25519MLKEM768` 两段 ClientHello，与 Xray `26.12.22` 默认 **Chrome 155** 不同）；`firefox`、`safari`、`edge`、`ios`、`qq` 在两边一致。遇到握手后卡顿或间歇断流时，建议**一次只改一个变量**测试（`firefox` / `safari` / `ios`）。其中 `ios` / `edge` / `qq` 这种单包小指纹兼容本项目的 sing-box 服务端，但**不要照搬到 Xray `26.9.8+` 服务端**（无 ML-KEM 会被拒收）。
-- **Hysteria2 定位**：定位为备用/高吞吐加速，不建议作为手机唯一主力（国内 2026 H2 仍频繁出现 UDP 限速或端口封锁）。本脚本生成单端口 UDP 8443（不含端口跳跃与 salamander 混淆），默认不开启 Chrome QUIC 伪装（固定 30 秒空闲超时且不兼容 Ed25519），也不包含未发布的 `hopOnTimeout`。遇 UDP 限速可改用 `reality` 或通过菜单 `10)` 更换端口。
+- **uTLS 指纹差异与单变量排查**：据当前版本资料，`sing-box 1.14.11` 的 `chrome` 指纹仍映射 **Chrome 133**（含 `X25519MLKEM768` 两段 ClientHello，与 Xray `26.12.22` 默认 **Chrome 155** 不同）；`firefox`、`safari`、`edge`、`ios`、`qq` 在两边一致。遇到握手后卡顿或间歇断流时，建议**一次只改一个变量**测试（`firefox` / `safari` / `ios`）。其中 `ios` / `edge` / `qq` 这种单包小指纹兼容本项目的 sing-box 服务端，但**不要照搬到 Xray `26.9.8+` 服务端**（无 ML-KEM 会被拒收）。
+- **Hysteria2 定位**：定位为备用/高吞吐加速，不建议作为手机唯一主力（部分国内网络环境可能出现 UDP 限速或端口封锁）。本脚本生成单端口 UDP 8443（不含端口跳跃与 salamander 混淆），默认不开启 Chrome QUIC 伪装（固定 30 秒空闲超时且不兼容 Ed25519），也不包含未发布的 `hopOnTimeout`。遇 UDP 限速可改用 `reality` 或通过菜单 `10)` 更换端口。
 - **未集成组件**：不包含 Xray、XHTTP、XDRIVE、FinalMask、VLESS Encryption、VLESS Seed（未合并）、Tsubasa、SUDOKU、NaiveProxy（若在其他地方自用 Xray 客户端，注意 `v26.12.22` 已移除 VLESS 出站 `settings.vnext`；本项目纯 sing-box 不受影响）。QUIC/SNI 分片同样不是永久免疫方案。
 
 ## 一键安装 / 生成
@@ -18,7 +20,7 @@
 首次安装并生成配置、订阅和规则集：
 
 ```bash
-curl -fsSL [https://raw.githubusercontent.com/Chaobin8/my-singbox-setup/main/sb.sh](https://raw.githubusercontent.com/Chaobin8/my-singbox-setup/main/sb.sh) -o /tmp/sb.sh && sudo bash /tmp/sb.sh install
+curl -fsSL https://raw.githubusercontent.com/Chaobin8/my-singbox-setup/main/sb.sh -o /tmp/sb.sh && sudo bash /tmp/sb.sh install
 ```
 
 安装完成后，`sudo sb links` 会显示三条带 token 的订阅地址。订阅地址由服务器 IP、端口和 token 动态生成，不能在 README 里写死。
@@ -26,7 +28,7 @@ curl -fsSL [https://raw.githubusercontent.com/Chaobin8/my-singbox-setup/main/sb.
 GitHub raw 打不开时，把上面命令里的脚本地址换成：
 
 ```text
-[https://testingcf.jsdelivr.net/gh/Chaobin8/my-singbox-setup@main/sb.sh](https://testingcf.jsdelivr.net/gh/Chaobin8/my-singbox-setup@main/sb.sh)
+https://testingcf.jsdelivr.net/gh/Chaobin8/my-singbox-setup@main/sb.sh
 ```
 
 ## 端口
@@ -83,7 +85,7 @@ GitHub raw 打不开时，把上面命令里的脚本地址换成：
 - FlClash：`mihomo.yaml`
 - Shadowrocket：`shadowrocket.txt`（仅含 Reality，不含 Hysteria2）
 
-SFA 使用 2 个 MetaCubeX 规则集（`geosite-cn`、`geoip-cn`），显式处理 Google/Telegram，启用 fake-IP、DNS 分流和 QUIC 拒绝。`✈️ Proxy` 默认选择 `♻️ 自动选择`，每 2 分钟测速一次（`tolerance: 100`，`reality` 优先）；也可以手动固定 `hysteria2` 或 `reality`（手动固定可减少跨协议周期测速请求）。
+SFA 使用 2 个 MetaCubeX 规则集（`geosite-cn`、`geoip-cn`），显式处理 Google/Telegram，启用 fake-IP、DNS 分流和 QUIC 拒绝。`✈️ Proxy` 默认选择 `♻️ 自动选择`，每 2 分钟测速一次（按延迟选择，可能选到 Reality）；也可以手动固定 `hysteria2` 或 `reality`（手动固定可减少跨协议周期测速请求）。
 
 FlClash 只保留 `Proxy`、`Auto` 两组，规则按同一模式精简；`Proxy` 默认选择 `Auto`，自动组每 2 分钟测速一次。TUN 仍由 FlClash App 管理，DNS 已写入 `mihomo.yaml`。
 
@@ -99,7 +101,7 @@ FlClash 客户端还需设置：
 - TCP 拥塞控制：有 `bbr` 就选 `bbr` 测试，没有就保持 `cubic`；
 - IPv6：关闭。
 
-FlClash 的 DNS 使用规则模式 fake-ip-filter：Google/Telegram 使用 fake-IP，`geosite-cn` 和 `extra_cn_direct_domains` 使用真实本地解析，其余继续 fake-IP；国内域名走本地 DNS，海外域名回退到经 `Proxy` 的 DoH。
+FlClash 的 DNS 使用规则模式 fake-ip-filter：Google/Telegram 使用 fake-IP，`geosite-cn` 和 `extra_cn_direct_domains` 使用真实本地解析，其余继续 fake-IP。默认 `nameserver` 使用经 `Proxy` 的 DoH；仅 CN、`.cn` 和本地域名通过 `nameserver-policy` 使用国内 DNS，不再以本地 DNS 作为海外域名的主解析。
 
 自动选择按延迟选择节点，可能选到 Reality，不代表吞吐量永远最高。大文件下载如果实测 Hysteria2 更快，可以手动固定 Hysteria2。如果客户端之前缓存过 Hysteria2/Reality 的选择，仅更新订阅不会覆盖客户端保存的手动选择，请先手动点一次 `♻️ 自动选择` / `Auto`，或清除订阅缓存。
 
@@ -122,7 +124,7 @@ sudo sb uninstall --yes
 如果 `/usr/local/bin/sb` 还是旧版，可以直接从仓库运行新版卸载：
 
 ```bash
-curl -fsSL [https://raw.githubusercontent.com/Chaobin8/my-singbox-setup/main/sb.sh](https://raw.githubusercontent.com/Chaobin8/my-singbox-setup/main/sb.sh) -o /tmp/sb.sh && sudo bash /tmp/sb.sh uninstall
+curl -fsSL https://raw.githubusercontent.com/Chaobin8/my-singbox-setup/main/sb.sh -o /tmp/sb.sh && sudo bash /tmp/sb.sh uninstall
 ```
 
 会删除本项目生成的服务、配置、订阅、规则集和脚本；如果安装前备份了原始 Caddyfile 或 `/etc/sing-box`，会恢复原配置。

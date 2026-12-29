@@ -8,7 +8,7 @@
 set -Eeuo pipefail
 umask 077
 
-readonly SB_VERSION="1.2.0"
+readonly SB_VERSION="1.2.1"
 readonly SB_SCRIPT_UPDATE_URL_DEFAULT="https://raw.githubusercontent.com/Chaobin8/my-singbox-setup/main/sb.sh"
 readonly SB_SCRIPT_UPDATE_FALLBACK_DEFAULT="https://testingcf.jsdelivr.net/gh/Chaobin8/my-singbox-setup@main/sb.sh"
 readonly SING_BOX_VERSION="1.14.11"
@@ -1004,12 +1004,32 @@ mihomo = {
             "MATCH,fake-ip",
         ],
         "default-nameserver": ["223.5.5.5", "119.29.29.29"],
-        "nameserver": ["223.5.5.5", "119.29.29.29"],
-        "fallback": [
+        "nameserver": [
             "https://8.8.8.8/dns-query#Proxy",
             "https://1.1.1.1/dns-query#Proxy",
         ],
-        "fallback-filter": {"geoip": True, "geoip-code": "CN"},
+        "nameserver-policy": {
+            "+.google.cn": ["https://8.8.8.8/dns-query#Proxy", "https://1.1.1.1/dns-query#Proxy"],
+            "+.google.com.cn": ["https://8.8.8.8/dns-query#Proxy", "https://1.1.1.1/dns-query#Proxy"],
+            "+.g.cn": ["https://8.8.8.8/dns-query#Proxy", "https://1.1.1.1/dns-query#Proxy"],
+            "+.googleapis.cn": ["https://8.8.8.8/dns-query#Proxy", "https://1.1.1.1/dns-query#Proxy"],
+            "+.gstatic.cn": ["https://8.8.8.8/dns-query#Proxy", "https://1.1.1.1/dns-query#Proxy"],
+            "+.ggpht.cn": ["https://8.8.8.8/dns-query#Proxy", "https://1.1.1.1/dns-query#Proxy"],
+            "geosite:cn": ["223.5.5.5", "119.29.29.29"],
+            "+.cn": ["223.5.5.5", "119.29.29.29"],
+            "+.lan": ["223.5.5.5", "119.29.29.29"],
+            "+.local": ["223.5.5.5", "119.29.29.29"],
+            "localhost": ["223.5.5.5", "119.29.29.29"],
+            "localhost.ptlogin2.qq.com": ["223.5.5.5", "119.29.29.29"],
+            "market.xiaomi.com": ["223.5.5.5", "119.29.29.29"],
+            "+.msftconnecttest.com": ["223.5.5.5", "119.29.29.29"],
+            "+.msftncsi.com": ["223.5.5.5", "119.29.29.29"],
+            "+.ntp.org": ["223.5.5.5", "119.29.29.29"],
+            "time.apple.com": ["223.5.5.5", "119.29.29.29"],
+            "time.windows.com": ["223.5.5.5", "119.29.29.29"],
+            "ntp.aliyun.com": ["223.5.5.5", "119.29.29.29"],
+            "ntp.tencent.com": ["223.5.5.5", "119.29.29.29"],
+        },
         "proxy-server-nameserver": ["223.5.5.5", "119.29.29.29"],
         "direct-nameserver": ["223.5.5.5", "119.29.29.29"],
     },
@@ -1190,11 +1210,20 @@ assert "tun" not in mihomo
 assert mihomo["dns"]["enable"] is True
 assert mihomo["dns"]["enhanced-mode"] == "fake-ip"
 assert mihomo["dns"]["ipv6"] is False
-assert mihomo["dns"]["fallback"] == [
+assert "fallback" not in mihomo["dns"]
+assert "fallback-filter" not in mihomo["dns"]
+assert mihomo["dns"]["nameserver"] == [
     "https://8.8.8.8/dns-query#Proxy",
     "https://1.1.1.1/dns-query#Proxy",
 ]
-assert mihomo["dns"]["fallback-filter"] == {"geoip": True, "geoip-code": "CN"}
+dns_policy = mihomo["dns"]["nameserver-policy"]
+assert dns_policy["geosite:cn"] == ["223.5.5.5", "119.29.29.29"]
+assert dns_policy["+.cn"] == ["223.5.5.5", "119.29.29.29"]
+for host in ("google.cn", "google.com.cn", "g.cn", "googleapis.cn", "gstatic.cn", "ggpht.cn"):
+    assert dns_policy[f"+.{host}"] == [
+        "https://8.8.8.8/dns-query#Proxy",
+        "https://1.1.1.1/dns-query#Proxy",
+    ]
 assert mihomo["dns"]["fake-ip-filter-mode"] == "rule"
 fake_ip_filter = mihomo["dns"]["fake-ip-filter"]
 assert "GEOSITE,google,fake-ip" in fake_ip_filter
