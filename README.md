@@ -8,8 +8,8 @@
 
 > 以下协议实现、指纹和网络环境判断属于版本相关的经验说明，具体行为会随 sing-box/Xray 版本、地区和运营商变化，请以实际测试为准。
 
-- 当前脚本版本：`SB 1.2.3`，锁定官方稳定版 `sing-box 1.14.11`（校验 amd64 / arm64 SHA256），不自动追 `1.15.0-beta.*`。
-- 保持纯 IPv4（服务端与 Caddy 监听 `0.0.0.0`、`dns.strategy: ipv4_only`、sysctl 禁用 IPv6）且不部署公网明文面板。部分国内家宽 IPv4 NAT 可能存在并发连接数限制（具体数值因网络而异）；本项目为避免 IPv6 泄露及 IPv6 443 封锁风险，仍默认彻底禁用 IPv6。
+- 当前脚本版本：`SB 1.2.4`，锁定官方稳定版 `sing-box 1.14.11`（校验 amd64 / arm64 SHA256），不自动追 `1.15.0-beta.*`。
+- 保持纯 IPv4（服务端与 Caddy 监听 `0.0.0.0`、`dns.strategy: ipv4_only`、sysctl 禁用 IPv6）且不部署公网明文面板。部分国内家宽 IPv4 NAT 可能存在并发连接数限制（具体数值因网络而异）；本项目为避免 IPv6 泄露及 IPv6 443 封锁风险，仍默认彻底禁用 IPv6。SFA 客户端会额外建立 IPv6 TUN 路由并在 Rule/Global 模式下拒绝 IPv6，防止手机 IPv6 流量绕过 VPN。
 - **VLESS + REALITY + Vision**：严禁叠加 `multiplex` / `smux` / `mux`，脚本会在生成校验和 `doctor` 中强校验。
 - **uTLS 指纹差异与单变量排查**：据当前版本资料，`sing-box 1.14.11` 的 `chrome` 指纹仍映射 **Chrome 133**（含 `X25519MLKEM768` 两段 ClientHello，与 Xray `26.12.22` 默认 **Chrome 155** 不同）；`firefox`、`safari`、`edge`、`ios`、`qq` 在两边一致。遇到握手后卡顿或间歇断流时，建议**一次只改一个变量**测试（`firefox` / `safari` / `ios`）。其中 `ios` / `edge` / `qq` 这种单包小指纹兼容本项目的 sing-box 服务端，但**不要照搬到 Xray `26.9.8+` 服务端**（无 ML-KEM 会被拒收）。
 - **Hysteria2 定位**：定位为备用/高吞吐加速，不建议作为手机唯一主力（部分国内网络环境可能出现 UDP 限速或端口封锁）。本脚本生成单端口 UDP 8443（不含端口跳跃与 salamander 混淆），默认不开启 Chrome QUIC 伪装（固定 30 秒空闲超时且不兼容 Ed25519），也不包含未发布的 `hopOnTimeout`。遇 UDP 限速可改用 `reality` 或通过菜单 `10)` 更换端口。
@@ -85,7 +85,7 @@ https://testingcf.jsdelivr.net/gh/Chaobin8/my-singbox-setup@main/sb.sh
 - FlClash：`mihomo.yaml`
 - Shadowrocket：`shadowrocket.txt`（仅含 Reality，不含 Hysteria2）
 
-SFA 使用 2 个 MetaCubeX 规则集（`geosite-cn`、`geoip-cn`），显式处理 Google/Telegram，启用 fake-IP、DNS 分流和 QUIC 拒绝。`✈️ Proxy` 默认选择 `♻️ 自动选择`，每 2 分钟测速一次（按延迟选择，可能选到 Reality）；也可以手动固定 `hysteria2` 或 `reality`（手动固定可减少跨协议周期测速请求）。
+SFA 使用 2 个 MetaCubeX 规则集（`geosite-cn`、`geoip-cn`），显式处理 Google/Telegram，启用 fake-IP、DNS 分流和 QUIC 拒绝。SFA TUN 会捕获 IPv6 并在 Rule/Global 模式下拒绝，避免 App 通过 IPv6 绕过 VPN。`✈️ Proxy` 默认选择 `♻️ 自动选择`，每 2 分钟测速一次（按延迟选择，可能选到 Reality）；也可以手动固定 `hysteria2` 或 `reality`（手动固定可减少跨协议周期测速请求）。
 
 FlClash 只保留 `Proxy`、`Auto` 两组，规则按同一模式精简；`Proxy` 默认选择 `Auto`，自动组每 2 分钟测速一次。TUN 仍由 FlClash App 管理，DNS 已写入 `mihomo.yaml`。
 
@@ -105,7 +105,7 @@ FlClash 的 DNS 使用规则模式 fake-ip-filter：Google/Telegram 使用 fake-
 
 自动选择按延迟选择节点，可能选到 Reality，不代表吞吐量永远最高。大文件下载如果实测 Hysteria2 更快，可以手动固定 Hysteria2。如果客户端之前缓存过 Hysteria2/Reality 的选择，仅更新订阅不会覆盖客户端保存的手动选择，请先手动点一次 `♻️ 自动选择` / `Auto`，或清除订阅缓存。
 
-SFA 和 FlClash 都没有广告过滤，也没有 AI/YouTube/Netflix/Telegram 分组。固定某个 App 是否走 VPN，仍用 SFA 的 Per-App Proxy。
+SFA 和 FlClash 都没有广告过滤，也没有 AI/YouTube/Netflix/Telegram 分组。固定某个 App 是否走 VPN，仍用 SFA 的 Per-App Proxy。SFA 若要覆盖全部 App，请关闭 Per-App Proxy，并关闭系统的“允许应用绕过 VPN”（Allow apps to bypass VPN）；这两个是 App 自身设置，订阅配置无法强制覆盖。
 
 ## 一键卸载
 

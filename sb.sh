@@ -8,7 +8,7 @@
 set -Eeuo pipefail
 umask 077
 
-readonly SB_VERSION="1.2.3"
+readonly SB_VERSION="1.2.4"
 readonly SB_SCRIPT_UPDATE_URL_DEFAULT="https://raw.githubusercontent.com/Chaobin8/my-singbox-setup/main/sb.sh"
 readonly SB_SCRIPT_UPDATE_FALLBACK_DEFAULT="https://testingcf.jsdelivr.net/gh/Chaobin8/my-singbox-setup@main/sb.sh"
 readonly SING_BOX_VERSION="1.14.11"
@@ -794,7 +794,7 @@ client = {
         {
             "type": "tun",
             "tag": "tun-in",
-            "address": "172.19.0.1/30",
+            "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
             "auto_route": True,
             "strict_route": True,
             "mtu": 1360,
@@ -877,12 +877,13 @@ client = {
                 "action": "hijack-dns",
             },
             {"network": ["tcp", "udp"], "port": 853, "action": "reject"},
+            {"clash_mode": "Direct", "outbound": "🎯 direct"},
+            {"ip_cidr": ["::/0"], "action": "reject"},
             {"ip_is_private": True, "outbound": "🎯 direct"},
             {"ip_cidr": [f"{public_ip}/32"], "outbound": "🎯 direct"},
             {"network": ["udp"], "port": 123, "outbound": "🎯 direct"},
             {"clash_mode": "Global", "network": ["udp"], "port": 443, "action": "reject"},
             {"clash_mode": "Global", "outbound": "✈️ Proxy"},
-            {"clash_mode": "Direct", "outbound": "🎯 direct"},
             {"domain_suffix": google_domains, "network": ["udp"], "port": 443, "action": "reject"},
             {"domain_suffix": google_domains, "outbound": "✈️ Proxy"},
             {"domain_suffix": telegram_domains, "outbound": "✈️ Proxy"},
@@ -1154,7 +1155,7 @@ assert server["dns"]["strategy"] == "ipv4_only"
 inbound_types = [item["type"] for item in client["inbounds"]]
 assert inbound_types == ["tun", "mixed"]
 tun = client["inbounds"][0]
-assert tun["address"] == "172.19.0.1/30" and tun["auto_route"] is True and tun["strict_route"] is True
+assert tun["address"] == ["172.19.0.1/30", "fdfe:dcba:9876::1/126"] and tun["auto_route"] is True and tun["strict_route"] is True
 assert tun["mtu"] == 1360
 assert "platform" in tun and tun["platform"]["http_proxy"]["enabled"] is True
 assert [item["tag"] for item in client["outbounds"]] == [
@@ -1173,6 +1174,20 @@ assert client["outbounds"][3]["type"] == "selector"
 assert client["outbounds"][3]["default"] == "♻️ 自动选择"
 assert client["outbounds"][3]["outbounds"] == ["♻️ 自动选择", "reality", "hysteria2"]
 assert client["route"]["final"] == "✈️ Proxy"
+assert any(
+    rule.get("ip_cidr") == ["::/0"] and rule.get("action") == "reject"
+    for rule in client["route"]["rules"]
+)
+assert next(
+    index for index, rule in enumerate(client["route"]["rules"])
+    if rule.get("clash_mode") == "Direct"
+) < next(
+    index for index, rule in enumerate(client["route"]["rules"])
+    if rule.get("ip_cidr") == ["::/0"]
+) < next(
+    index for index, rule in enumerate(client["route"]["rules"])
+    if rule.get("clash_mode") == "Global" and rule.get("outbound") == "✈️ Proxy"
+)
 assert client["experimental"]["clash_api"]["external_controller"] == "127.0.0.1:9090"
 assert client["experimental"]["clash_api"]["default_mode"] == state["default_mode"]
 assert "ntp" not in client
