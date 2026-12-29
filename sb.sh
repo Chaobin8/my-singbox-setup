@@ -8,7 +8,7 @@
 set -Eeuo pipefail
 umask 077
 
-readonly SB_VERSION="1.1.9"
+readonly SB_VERSION="1.1.10"
 readonly SB_SCRIPT_UPDATE_URL_DEFAULT="https://raw.githubusercontent.com/Chaobin8/my-singbox-setup/main/sb.sh"
 readonly SB_SCRIPT_UPDATE_FALLBACK_DEFAULT="https://testingcf.jsdelivr.net/gh/Chaobin8/my-singbox-setup@main/sb.sh"
 readonly SING_BOX_VERSION="1.14.11"
@@ -611,6 +611,7 @@ write_json("config.json", server)
 
 google_domains = [
     "google.com", "googleplay.com", "googleapis.com", "googleapis.cn",
+    "google.cn", "google.com.cn", "g.cn",
     "gstatic.com", "gstatic.cn", "googleusercontent.com", "ggpht.com",
     "ggpht.cn", "gvt1.com", "gvt2.com", "gvt3.com", "gvt1-cn.com",
     "gvt2-cn.com", "gvt3-cn.com", "xn--ngstr-lra8j.com",
@@ -621,8 +622,9 @@ telegram_domains = [
     "tdesktop.com", "telegram.dog", "cdn-telegram.org",
 ]
 # Additional suffixes that are known to be domestic services and should bypass
-# both FakeIP and the proxy. Keep this list small and explicit; add domains
-# here when a domestic service is incorrectly routed through the proxy.
+# both FakeIP and the proxy, unless an earlier explicit proxy rule matches.
+# Keep this list small and explicit; add domains here when a domestic service
+# is incorrectly routed through the proxy.
 extra_cn_direct_domains = [
     "cn",
 ]
@@ -874,19 +876,31 @@ mihomo = {
         "ipv6": False,
         "enhanced-mode": "fake-ip",
         "fake-ip-range": "198.18.0.1/16",
+        "fake-ip-filter-mode": "rule",
         "fake-ip-filter": [
-            "*.lan",
-            "*.local",
-            "localhost",
-            "localhost.ptlogin2.qq.com",
-            "market.xiaomi.com",
-            "*.msftconnecttest.com",
-            "*.msftncsi.com",
-            "*.ntp.org",
-            "time.apple.com",
-            "time.windows.com",
-            "ntp.aliyun.com",
-            "ntp.tencent.com",
+            "GEOSITE,google,fake-ip",
+            "GEOSITE,telegram,fake-ip",
+            "DOMAIN-SUFFIX,google.cn,fake-ip",
+            "DOMAIN-SUFFIX,google.com.cn,fake-ip",
+            "DOMAIN-SUFFIX,g.cn,fake-ip",
+            "DOMAIN-SUFFIX,googleapis.cn,fake-ip",
+            "DOMAIN-SUFFIX,gstatic.cn,fake-ip",
+            "DOMAIN-SUFFIX,ggpht.cn,fake-ip",
+            "GEOSITE,cn,real-ip",
+            "DOMAIN-SUFFIX,cn,real-ip",
+            "DOMAIN-SUFFIX,lan,real-ip",
+            "DOMAIN-SUFFIX,local,real-ip",
+            "DOMAIN,localhost,real-ip",
+            "DOMAIN,localhost.ptlogin2.qq.com,real-ip",
+            "DOMAIN,market.xiaomi.com,real-ip",
+            "DOMAIN-SUFFIX,msftconnecttest.com,real-ip",
+            "DOMAIN-SUFFIX,msftncsi.com,real-ip",
+            "DOMAIN-SUFFIX,ntp.org,real-ip",
+            "DOMAIN,time.apple.com,real-ip",
+            "DOMAIN,time.windows.com,real-ip",
+            "DOMAIN,ntp.aliyun.com,real-ip",
+            "DOMAIN,ntp.tencent.com,real-ip",
+            "MATCH,fake-ip",
         ],
         "default-nameserver": ["223.5.5.5", "119.29.29.29"],
         "nameserver": ["223.5.5.5", "119.29.29.29"],
@@ -1029,10 +1043,13 @@ assert client["dns"]["strategy"] == "ipv4_only"
 assert client["dns"]["optimistic"] == {"enabled": True, "timeout": "12h"}
 assert {item["tag"] for item in client["dns"]["servers"]} == {"fakeip", "dns-cn", "dns-proxy"}
 assert all(item.get("tag") in {"geosite-cn", "geoip-cn"} for item in client["route"]["rule_set"])
-assert any(
-    isinstance(rule.get("domain_suffix"), list) and "googleapis.cn" in rule["domain_suffix"]
-    for rule in client["route"]["rules"]
-)
+for host in ("googleapis.cn", "google.cn", "google.com.cn", "g.cn"):
+    assert any(
+        rule.get("outbound") == "✈️ Proxy"
+        and isinstance(rule.get("domain_suffix"), list)
+        and host in rule["domain_suffix"]
+        for rule in client["route"]["rules"]
+    )
 assert any(
     isinstance(rule.get("ip_cidr"), list) and "149.154.160.0/20" in rule["ip_cidr"]
     for rule in client["route"]["rules"]
@@ -1070,6 +1087,16 @@ assert mihomo["dns"]["fallback"] == [
     "https://1.1.1.1/dns-query#Proxy",
 ]
 assert mihomo["dns"]["fallback-filter"] == {"geoip": True, "geoip-code": "CN"}
+assert mihomo["dns"]["fake-ip-filter-mode"] == "rule"
+fake_ip_filter = mihomo["dns"]["fake-ip-filter"]
+assert "GEOSITE,google,fake-ip" in fake_ip_filter
+assert "GEOSITE,telegram,fake-ip" in fake_ip_filter
+assert "GEOSITE,cn,real-ip" in fake_ip_filter
+assert "DOMAIN-SUFFIX,cn,real-ip" in fake_ip_filter
+assert "MATCH,fake-ip" == fake_ip_filter[-1]
+for host in ("google.cn", "google.com.cn", "g.cn", "googleapis.cn", "gstatic.cn", "ggpht.cn"):
+    assert f"DOMAIN-SUFFIX,{host},fake-ip" in fake_ip_filter
+    assert fake_ip_filter.index(f"DOMAIN-SUFFIX,{host},fake-ip") < fake_ip_filter.index("DOMAIN-SUFFIX,cn,real-ip")
 assert len(mihomo["proxies"]) == 2
 assert mihomo["proxies"][1]["fingerprint"] == state["hysteria2"]["cert_sha256"]
 assert [item["name"] for item in mihomo["proxy-groups"]] == ["Proxy", "Auto"]
@@ -1084,10 +1111,11 @@ assert "GEOSITE,telegram,Telegram" not in mihomo_rule_set
 assert "GEOSITE,youtube,YouTube" not in mihomo_rule_set
 assert "GEOSITE,tencent,DIRECT" not in mihomo_rule_set
 assert "DOMAIN-SUFFIX,google.com,Proxy" in mihomo_rule_set
-assert "DOMAIN-SUFFIX,googleapis.cn,Proxy" in mihomo_rule_set
+for host in ("googleapis.cn", "google.cn", "google.com.cn", "g.cn"):
+    assert f"DOMAIN-SUFFIX,{host},Proxy" in mihomo_rule_set
+    assert mihomo_rule_set.index(f"DOMAIN-SUFFIX,{host},Proxy") < mihomo_rule_set.index("DOMAIN-SUFFIX,cn,DIRECT")
 assert "DOMAIN-SUFFIX,telegram.org,Proxy" in mihomo_rule_set
 assert "DOMAIN-SUFFIX,cn,DIRECT" in mihomo_rule_set
-assert mihomo_rule_set.index("DOMAIN-SUFFIX,googleapis.cn,Proxy") < mihomo_rule_set.index("DOMAIN-SUFFIX,cn,DIRECT")
 assert "IP-CIDR,149.154.160.0/20,Proxy,no-resolve" in mihomo_rule_set
 assert "IP-CIDR6,2001:b28:f23d::/48,Proxy,no-resolve" in mihomo_rule_set
 assert "AND,((NETWORK,UDP),(DST-PORT,443),(GEOSITE,google)),REJECT" in mihomo_rule_set

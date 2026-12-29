@@ -72,7 +72,7 @@ SFA 使用 2 个 MetaCubeX 规则集（`geosite-cn`、`geoip-cn`），显式处�
 
 FlClash 只保留 `Proxy`、`Auto` 两组，规则按同一模式精简；`Proxy` 默认选择 `Auto`，自动组每 2 分钟测速一次。TUN 仍由 FlClash App 管理，DNS 已写入 `mihomo.yaml`。
 
-分流继续以实时更新的 `geosite-cn` 为主要依据，不会为了使用 `geoip-cn` 而把所有未分类域名先交给国内 DNS 解析。脚本的 `extra_cn_direct_domains` 列表提供显式国内直连入口，默认包含 `cn`；如果发现政务、银行、学校或国内 CDN 域名被错误送往代理，可把对应后缀加入仓库中的该列表，再用新版脚本重新运行 `install`（或执行 `sudo sb sync`）发布。Google 和 Telegram 的显式代理规则排在它前面，因此 `googleapis.cn` 等域名仍按代理规则处理。
+分流继续以实时更新的 `geosite-cn` 为主要依据，不会为了使用 `geoip-cn` 而把所有未分类域名先交给国内 DNS 解析。脚本的 `extra_cn_direct_domains` 列表提供显式国内直连入口，默认包含 `cn`；如果发现政务、银行、学校或国内 CDN 域名被错误送往代理，可把对应后缀加入仓库中的该列表，再用新版脚本重新运行 `install`（或执行 `sudo sb sync`）发布。Google 和 Telegram 的显式代理规则排在它前面；`googleapis.cn`、`google.cn`、`google.com.cn`、`g.cn` 也加入 Google 列表，因此不会被 `.cn` 直连规则误放行。
 
 SFA 的 DNS 乐观缓存最长返回过期结果的时间已从 72 小时缩短为 12 小时；FakeIP 映射仍由 `store_fakeip` 持久化。Telegram IP 段已与 Telegram 官方 CIDR 列表同步，旧的 `95.161.64.0/20` 已移除。
 
@@ -84,7 +84,7 @@ FlClash 客户端还需设置：
 - TCP 拥塞控制：有 `bbr` 就选 `bbr` 测试，没有就保持 `cubic`；
 - IPv6：关闭。
 
-FlClash 的 DNS 使用 fake-IP；国内域名走本地 DNS，海外域名回退到经 `Proxy` 的 DoH。
+FlClash 的 DNS 使用规则模式 fake-ip-filter：Google/Telegram 使用 fake-IP，`geosite-cn` 和 `.cn` 使用真实本地解析，其余继续 fake-IP；国内域名走本地 DNS，海外域名回退到经 `Proxy` 的 DoH。
 
 自动选择按延迟选择节点，可能选到 Reality，不代表吞吐量永远最高。大文件下载如果实测 Hysteria2 更快，可以手动固定 Hysteria2。如果客户端之前缓存过 Hysteria2/Reality 的选择，仅更新订阅不会覆盖客户端保存的手动选择，请先手动点一次 `✈️ 自动选择`/`Auto`，或清除订阅缓存。
 
