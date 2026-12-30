@@ -8,10 +8,10 @@
 
 > 以下协议实现、指纹和网络环境判断属于版本相关的经验说明，具体行为会随 sing-box/Xray 版本、地区和运营商变化，请以实际测试为准。
 
-- 当前脚本版本：`SB 1.2.4`，锁定官方稳定版 `sing-box 1.14.11`（校验 amd64 / arm64 SHA256），不自动追 `1.15.0-beta.*`。
+- 当前脚本版本：`SB 1.2.5`，锁定官方稳定版 `sing-box 1.14.11`（校验 amd64 / arm64 SHA256），不自动追 `1.15.0-beta.*`。
 - 保持纯 IPv4（服务端与 Caddy 监听 `0.0.0.0`、`dns.strategy: ipv4_only`、sysctl 禁用 IPv6）且不部署公网明文面板。部分国内家宽 IPv4 NAT 可能存在并发连接数限制（具体数值因网络而异）；本项目为避免 IPv6 泄露及 IPv6 443 封锁风险，仍默认彻底禁用 IPv6。SFA 客户端会额外建立 IPv6 TUN 路由并在 Rule/Global 模式下拒绝 IPv6，防止手机 IPv6 流量绕过 VPN。
 - **VLESS + REALITY + Vision**：严禁叠加 `multiplex` / `smux` / `mux`，脚本会在生成校验和 `doctor` 中强校验。
-- **uTLS 指纹差异与单变量排查**：据当前版本资料，`sing-box 1.14.11` 的 `chrome` 指纹仍映射 **Chrome 133**（含 `X25519MLKEM768` 两段 ClientHello，与 Xray `26.12.22` 默认 **Chrome 155** 不同）；`firefox`、`safari`、`edge`、`ios`、`qq` 在两边一致。遇到握手后卡顿或间歇断流时，建议**一次只改一个变量**测试（`firefox` / `safari` / `ios`）。其中 `ios` / `edge` / `qq` 这种单包小指纹兼容本项目的 sing-box 服务端，但**不要照搬到 Xray `26.9.8+` 服务端**（无 ML-KEM 会被拒收）。
+- **uTLS 指纹差异与单变量排查**：新安装默认指纹已改为 `firefox`（已部署的 VPS 保留原 `state.json`，需手动执行 `sudo sb client set fingerprint firefox` 切换）。据当前版本资料，`sing-box 1.14.11` 的 `chrome` 指纹仍映射 **Chrome 133**（含 `X25519MLKEM768` 两段 ClientHello，与 Xray `26.12.22` 默认 **Chrome 155** 不同）；`firefox`、`safari`、`edge`、`ios`、`qq` 在两边一致。遇到握手后卡顿或间歇断流时，建议**一次只改一个变量**测试（`firefox` / `safari` / `ios`）。其中 `ios` / `edge` / `qq` 这种单包小指纹兼容本项目的 sing-box 服务端，但**不要照搬到 Xray `26.9.8+` 服务端**（无 ML-KEM 会被拒收）。
 - **Hysteria2 定位**：定位为备用/高吞吐加速，不建议作为手机唯一主力（部分国内网络环境可能出现 UDP 限速或端口封锁）。本脚本生成单端口 UDP 8443（不含端口跳跃与 salamander 混淆），默认不开启 Chrome QUIC 伪装（固定 30 秒空闲超时且不兼容 Ed25519），也不包含未发布的 `hopOnTimeout`。遇 UDP 限速可改用 `reality` 或通过菜单 `10)` 更换端口。
 - **未集成组件**：不包含 Xray、XHTTP、XDRIVE、FinalMask、VLESS Encryption、VLESS Seed（未合并）、Tsubasa、SUDOKU、NaiveProxy（若在其他地方自用 Xray 客户端，注意 `v26.12.22` 已移除 VLESS 出站 `settings.vnext`；本项目纯 sing-box 不受影响）。QUIC/SNI 分片同样不是永久免疫方案。
 
@@ -85,13 +85,13 @@ https://testingcf.jsdelivr.net/gh/Chaobin8/my-singbox-setup@main/sb.sh
 - FlClash：`mihomo.yaml`
 - Shadowrocket：`shadowrocket.txt`（仅含 Reality，不含 Hysteria2）
 
-SFA 使用 2 个 MetaCubeX 规则集（`geosite-cn`、`geoip-cn`），显式处理 Google/Telegram，启用 fake-IP、DNS 分流和 QUIC 拒绝。SFA TUN 会捕获 IPv6 并在 Rule/Global 模式下拒绝，避免 App 通过 IPv6 绕过 VPN。`✈️ Proxy` 默认选择 `♻️ 自动选择`，每 2 分钟测速一次（按延迟选择，可能选到 Reality）；也可以手动固定 `hysteria2` 或 `reality`（手动固定可减少跨协议周期测速请求）。
+SFA 使用 2 个 MetaCubeX 规则集（`geosite-cn`、`geoip-cn`），显式处理 Google/Telegram，启用 fake-IP、DNS 分流和 QUIC 拒绝。SFA TUN 会捕获 IPv6 并在 Rule/Global 模式下拒绝，避免 App 通过 IPv6 绕过 VPN。`✈️ Proxy` 默认选择 `♻️ 自动选择`，每 1 分钟测速一次（容差 50ms，切节点时中断旧连接，降低换网后的死连接空窗）；也可以手动固定 `hysteria2` 或 `reality`（手动固定可减少跨协议周期测速请求）。
 
-FlClash 只保留 `Proxy`、`Auto` 两组，规则按同一模式精简；`Proxy` 默认选择 `Auto`，自动组每 2 分钟测速一次。TUN 仍由 FlClash App 管理，DNS 已写入 `mihomo.yaml`。
+FlClash 只保留 `Proxy`、`Auto` 两组，规则按同一模式精简；`Proxy` 默认选择 `Auto`（节点顺序已与 SFA 对齐为 `SB-Reality` 在前），自动组每 1 分钟测速一次（容差 50ms）。TUN 仍由 FlClash App 管理，DNS 已写入 `mihomo.yaml`。
 
 分流继续以实时更新的 `geosite-cn` 为主要依据，不会为了使用 `geoip-cn` 而把所有未分类域名先交给国内 DNS 解析。脚本的 `extra_cn_direct_domains` 列表提供显式国内直连入口，默认包含 `cn`（现已同步写入 SFA DNS/路由、FlClash 规则以及 FlClash `dns.fake-ip-filter`）；如果发现政务、银行、学校或国内 CDN 域名被错误送往代理，可把对应后缀加入仓库中的该列表，再用新版脚本重新运行 `install`（或执行 `sudo sb sync`）发布。Google 和 Telegram 的显式代理规则排在它前面；`googleapis.cn`、`google.cn`、`google.com.cn`、`g.cn` 也加入 Google 列表，因此不会被 `.cn` 直连规则误放行。
 
-SFA 的 DNS 乐观缓存最长返回过期结果的时间为 12 小时；FakeIP 映射由 `store_fakeip` 持久化。Telegram IP 段已与 Telegram 官方 CIDR 列表同步，旧的 `95.161.64.0/20` 已移除。
+SFA 国内 DNS（`dns-cn`）已由纯 UDP 53 升级为 DoH（`https://223.5.5.5/dns-query`），`dns.timeout` 收紧为 `5s`，乐观缓存最长返回过期结果的时间缩短为 1 小时，并关闭 `store_dns`（保留 `store_fakeip`），减少切换 Wi-Fi / 基站后旧网络缓存拖慢恢复的概率。Telegram IP 段已与 Telegram 官方 CIDR 列表同步，旧的 `95.161.64.0/20` 已移除。
 
 FlClash 客户端还需设置：
 
