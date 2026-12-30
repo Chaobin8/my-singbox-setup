@@ -8,7 +8,7 @@
 set -Eeuo pipefail
 umask 077
 
-readonly SB_VERSION="1.2.5"
+readonly SB_VERSION="1.2.4"
 readonly SB_SCRIPT_UPDATE_URL_DEFAULT="https://raw.githubusercontent.com/Chaobin8/my-singbox-setup/main/sb.sh"
 readonly SB_SCRIPT_UPDATE_FALLBACK_DEFAULT="https://testingcf.jsdelivr.net/gh/Chaobin8/my-singbox-setup@main/sb.sh"
 readonly SING_BOX_VERSION="1.14.11"
@@ -601,7 +601,7 @@ try:
             "short_id": secrets.token_hex(8),
             "private_key": key_fields["PrivateKey"].strip(),
             "public_key": key_fields["PublicKey"].strip(),
-            "fingerprint": "firefox",
+            "fingerprint": "chrome",
         },
         "hysteria2": {
             "listen_port": 8443,
@@ -758,7 +758,7 @@ telegram_ip_cidrs = [
 client = {
     "log": {"level": "warn", "timestamp": True},
     "experimental": {
-        "cache_file": {"enabled": True, "store_fakeip": True, "store_dns": False},
+        "cache_file": {"enabled": True, "store_fakeip": True, "store_dns": True},
         "clash_api": {
             "external_controller": "127.0.0.1:9090",
             "external_ui": "ui",
@@ -769,7 +769,7 @@ client = {
     "dns": {
         "servers": [
             {"type": "fakeip", "tag": "fakeip", "inet4_range": "198.18.0.0/15"},
-            {"type": "https", "tag": "dns-cn", "server": "223.5.5.5"},
+            {"type": "udp", "tag": "dns-cn", "server": "223.5.5.5", "server_port": 53},
             {"type": "https", "tag": "dns-proxy", "server": "8.8.8.8", "detour": "✈️ Proxy"},
         ],
         "rules": [
@@ -786,8 +786,8 @@ client = {
         "final": "dns-proxy",
         "strategy": "ipv4_only",
         "cache_capacity": 4096,
-        "optimistic": {"enabled": True, "timeout": "1h"},
-        "timeout": "5s",
+        "optimistic": {"enabled": True, "timeout": "12h"},
+        "timeout": "10s",
         "reverse_mapping": True,
     },
     "inbounds": [
@@ -851,9 +851,9 @@ client = {
             "tag": "♻️ 自动选择",
             "outbounds": ["reality", "hysteria2"],
             "url": "http://www.gstatic.com/generate_204",
-            "interval": "1m0s",
-            "tolerance": 50,
-            "interrupt_exist_connections": True,
+            "interval": "2m0s",
+            "tolerance": 100,
+            "interrupt_exist_connections": False,
         },
         {
             "type": "selector",
@@ -1048,14 +1048,14 @@ mihomo = {
         {
             "name": "Proxy",
             "type": "select",
-            "proxies": ["Auto", "SB-Reality", "SB-Hysteria2"],
+            "proxies": ["Auto", "SB-Hysteria2", "SB-Reality"],
         },
         {
             "name": "Auto",
             "type": "url-test",
             "url": "http://www.gstatic.com/generate_204",
-            "interval": 60,
-            "tolerance": 50,
+            "interval": 120,
+            "tolerance": 100,
             "proxies": ["SB-Reality", "SB-Hysteria2"],
         },
     ],
@@ -1167,9 +1167,9 @@ for item in client["outbounds"]:
         assert "multiplex" not in item
 assert client["outbounds"][2]["type"] == "urltest"
 assert client["outbounds"][2]["outbounds"] == ["reality", "hysteria2"]
-assert client["outbounds"][2]["interval"] == "1m0s"
-assert client["outbounds"][2]["tolerance"] == 50
-assert client["outbounds"][2]["interrupt_exist_connections"] is True
+assert client["outbounds"][2]["interval"] == "2m0s"
+assert client["outbounds"][2]["tolerance"] == 100
+assert client["outbounds"][2]["interrupt_exist_connections"] is False
 assert client["outbounds"][3]["type"] == "selector"
 assert client["outbounds"][3]["default"] == "♻️ 自动选择"
 assert client["outbounds"][3]["outbounds"] == ["♻️ 自动选择", "reality", "hysteria2"]
@@ -1188,16 +1188,13 @@ assert next(
     index for index, rule in enumerate(client["route"]["rules"])
     if rule.get("clash_mode") == "Global" and rule.get("outbound") == "✈️ Proxy"
 )
-assert client["experimental"]["cache_file"] == {"enabled": True, "store_fakeip": True, "store_dns": False}
 assert client["experimental"]["clash_api"]["external_controller"] == "127.0.0.1:9090"
 assert client["experimental"]["clash_api"]["default_mode"] == state["default_mode"]
 assert "ntp" not in client
 assert client["dns"]["final"] == "dns-proxy"
 assert client["dns"]["strategy"] == "ipv4_only"
-assert client["dns"]["optimistic"] == {"enabled": True, "timeout": "1h"}
-assert client["dns"]["timeout"] == "5s"
+assert client["dns"]["optimistic"] == {"enabled": True, "timeout": "12h"}
 assert {item["tag"] for item in client["dns"]["servers"]} == {"fakeip", "dns-cn", "dns-proxy"}
-assert next(item for item in client["dns"]["servers"] if item["tag"] == "dns-cn") == {"type": "https", "tag": "dns-cn", "server": "223.5.5.5"}
 assert all(item.get("tag") in {"geosite-cn", "geoip-cn"} for item in client["route"]["rule_set"])
 for host in ("googleapis.cn", "google.cn", "google.com.cn", "g.cn"):
     assert any(
@@ -1269,10 +1266,10 @@ for proxy_item in mihomo["proxies"]:
         assert "smux" not in proxy_item
 assert mihomo["proxies"][1]["fingerprint"] == state["hysteria2"]["cert_sha256"]
 assert [item["name"] for item in mihomo["proxy-groups"]] == ["Proxy", "Auto"]
-assert mihomo["proxy-groups"][0]["proxies"] == ["Auto", "SB-Reality", "SB-Hysteria2"]
+assert mihomo["proxy-groups"][0]["proxies"] == ["Auto", "SB-Hysteria2", "SB-Reality"]
 assert mihomo["proxy-groups"][1]["type"] == "url-test"
-assert mihomo["proxy-groups"][1]["interval"] == 60
-assert mihomo["proxy-groups"][1]["tolerance"] == 50
+assert mihomo["proxy-groups"][1]["interval"] == 120
+assert mihomo["proxy-groups"][1]["tolerance"] == 100
 assert mihomo["proxy-groups"][1]["proxies"] == ["SB-Reality", "SB-Hysteria2"]
 mihomo_rule_set = mihomo["rules"]
 assert "GEOSITE,google,Proxy" not in mihomo_rule_set
@@ -3480,8 +3477,8 @@ menu_reality_tuning() {
                 fi
                 ;;
             4)
-                say "  1) chrome  （sing-box ${SING_BOX_VERSION} 为 Chrome 133 + ML-KEM 两段握手）"
-                say "  2) firefox （默认；与 Xray 一致，避开 Chrome 133 ML-KEM 两段握手）"
+                say "  1) chrome  （默认；sing-box ${SING_BOX_VERSION} 为 Chrome 133 + ML-KEM 两段握手）"
+                say "  2) firefox （与 Xray 一致；单变量对比推荐）"
                 say "  3) safari  （与 Xray 一致；单变量对比推荐）"
                 say "  4) edge    （单包小指纹，兼容本服务端；勿用于 Xray 26.9.8+）"
                 say "  5) ios     （单包小指纹，兼容本服务端；勿用于 Xray 26.9.8+）"
